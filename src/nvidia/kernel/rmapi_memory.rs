@@ -83,6 +83,7 @@ unsafe extern "C" {
         length: u64,
         descriptor: i32,
         address: *mut u64,
+        file: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video_scatter(
         gpu_id: u32,
@@ -91,6 +92,7 @@ unsafe extern "C" {
         count: usize,
         descriptor: i32,
         address: *mut u64,
+        file: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
@@ -387,8 +389,8 @@ impl OsMemory for KernelOs {
         offset: u64,
         length: u64,
         descriptor: i32,
-    ) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
+    ) -> Result<(u64, u64), NvStatus> {
+        let (mut address, mut file) = (0u64, 0u64);
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = match crate::gsp_route::bar1_take(gpu, offset, length) {
             Some(result) => result?,
@@ -396,12 +398,19 @@ impl OsMemory for KernelOs {
         };
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
-        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
         match unsafe {
-            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+            nv_rs_rmapi_os_map_video(
+                gpu,
+                bar1_offset,
+                length,
+                descriptor,
+                &mut address,
+                &mut file,
+            )
         } {
-            0 => Ok(address),
+            0 => Ok((address, file)),
             error => {
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::gsp_route::bar1_give(gpu, bar1_offset, length);
@@ -427,8 +436,8 @@ impl OsMemory for KernelOs {
         gpu: u32,
         extents: &[Extent],
         descriptor: i32,
-    ) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
+    ) -> Result<(u64, u64), NvStatus> {
+        let (mut address, mut file) = (0u64, 0u64);
         #[cfg(not(nv_rs_edu_guest))]
         if super::pascal_userd_bar1_active(gpu) {
             // The dedicated root has no general framebuffer identity mapping.
@@ -447,9 +456,10 @@ impl OsMemory for KernelOs {
                 extents.len(),
                 descriptor,
                 &mut address,
+                &mut file,
             )
         } {
-            0 => Ok(address),
+            0 => Ok((address, file)),
             error => Err(NvStatus(error)),
         }
     }
