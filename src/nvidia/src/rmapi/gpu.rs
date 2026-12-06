@@ -10354,10 +10354,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
                 //   with ECC off and no gate still gets the all-zero OK reply below.
                 if !gpu.props.is_virtual
-                    && gpu.vbios_ecc_capable == Some(false)
                     && !gpu.props.simulation[3]
                     && !gpu.props.simulation[4]
+                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
                 {
+                    // No ECC unit record is enabled (or the VBIOS gate says the
+                    // board is not ECC-capable): stock answers NOT_SUPPORTED
+                    // before filling any unit status. This is the GA10x consumer
+                    // reply too, not just the pre-GSP path.
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
