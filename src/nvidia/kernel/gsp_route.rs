@@ -1200,6 +1200,8 @@ pub(crate) fn pre(
                         callback_arg: e.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
+                        slot: u32::MAX,
+                        generation: 0,
                     };
                     let _ = queue_or_defer_kcb(g, m.gpu, cb, &mut kcb_ring_full);
                 } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
@@ -4763,6 +4765,8 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
         callback_arg: 0,
         ev_data: [0, 0],
         ev_data_words: 0,
+        slot: u32::MAX,
+        generation: 0,
     },
 };
 
@@ -5762,6 +5766,8 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
                             callback_arg: f.callback_arg,
                             ev_data: [0, 0],
                             ev_data_words: 0,
+                            slot: u32::MAX,
+                            generation: 0,
                         });
                     }
                 } else if f.os_file != 0 {
@@ -5924,6 +5930,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                 callback_arg: e.callback_arg,
                                 ev_data: [pe.plug_mask, pe.unplug_mask],
                                 ev_data_words: ev_words,
+                                slot: u32::MAX,
+                                generation: 0,
                             };
                             if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                 crate::ga10x_gsp::error(
@@ -6000,6 +6008,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                     callback_arg: e.callback_arg,
                                     ev_data: [0, 0],
                                     ev_data_words: 0,
+                                    slot: u32::MAX,
+                                    generation: 0,
                                 };
                                 if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                     if win_hit {
@@ -6028,6 +6038,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                     callback_arg: e.callback_arg,
                                     ev_data: [win_sem, 0],
                                     ev_data_words: 1,
+                                    slot: u32::MAX,
+                                    generation: 0,
                                 };
                                 if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                     g.ev.requeue_win_sem(win_sem);
@@ -6059,6 +6071,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                             callback_arg: e.callback_arg,
                                             ev_data: [head as u32, sem_idx],
                                             ev_data_words: 2,
+                                            slot: u32::MAX,
+                                            generation: 0,
                                         };
                                         if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                             g.ev.requeue_rg_sem(head, 1 << sem_idx);
@@ -6117,6 +6131,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         callback_arg: e.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
+                        slot: u32::MAX,
+                        generation: 0,
                     };
                     if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                         g.ev.requeue_pending(fired_bits);
