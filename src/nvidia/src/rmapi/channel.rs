@@ -6197,6 +6197,7 @@ mod unit_tests {
                 handle: 0,
                 gpu: 0,
                 size: 0x1000,
+                logical_size: 0x1000,
                 p2p: 0,
                 duped: false,
                 backing: Backing::System {
@@ -6215,6 +6216,7 @@ mod unit_tests {
                 handle: 0,
                 gpu: 0,
                 size: 0x1000,
+                logical_size: 0x1000,
                 p2p: 0,
                 duped: false,
                 backing: Backing::Video {
