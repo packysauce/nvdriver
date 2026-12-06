@@ -5556,6 +5556,54 @@ mod tests {
     }
 
     #[test]
+    fn video_orphan_drop_keeps_memory_a_file_still_maps() {
+        // A channel keeps its USERD as an orphan after the memory object is freed; a file mapped it before that.
+        let region = VideoRegion {
+            base: 0x0040_0000,
+            last: 0x0040_ffff,
+        };
+        let backing = Backing::Video {
+            offset: 0x0040_0000,
+            bytes: 0x1_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let object = |handle| Object {
+            client: 1,
+            handle,
+            gpu: 5,
+            size: 0x1_0000,
+            backing,
+            p2p: 0,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        table.insert(object(1)).unwrap();
+        let pin = table.pin_file_mapping(5, backing).unwrap();
+        table.set_file_pin(pin, 7);
+        assert!(table.remove(1, 1).is_some());
+        table.insert(object(0)).unwrap();
+
+        // The channel is freed while the file is still open: the memory stays taken.
+        table.drop_video_orphan(5, 0x0040_0000);
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x1_0000));
+        let mut block = make_video_block(0x1_0000, 0, 0, 0);
+        assert!(table.video_alloc(5, &mut block, &region).is_err());
+
+        // Once the file closes, it can be given out again.
+        table.unpin_file(7);
+        assert!(!table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0));
+        let mut block = make_video_block(0x1_0000, 0, 0, 0);
+        assert_eq!(
+            table.video_alloc(5, &mut block, &region).map(|v| v.offset),
+            Ok(0x0040_0000)
+        );
+    }
+
+    #[test]
     fn video_orphan_drop_keeps_an_export_pinned_scatter_chain() {
         let region = VideoRegion {
             base: 0,
