@@ -3098,7 +3098,15 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::modeset_vram_alloc(gpu_id, size, align, flags, &mut *out)
+            let rc = crate::rmapi_node::modeset_vram_alloc(gpu_id, size, align, flags, &mut *out);
+            trace(
+                b"modeset vram alloc (gpu, size_lo, align_lo, rc)\0",
+                gpu_id,
+                size as u32,
+                align as u32,
+                rc as u32,
+            );
+            rc
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -3131,6 +3139,13 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
         crate::rmapi_node::modeset_vram_free(gpu_id, token);
+        trace(
+            b"modeset vram free (gpu, token_lo, 0, 0)\0",
+            gpu_id,
+            token as u32,
+            0,
+            0,
+        );
     }
     #[cfg(nv_rs_edu_guest)]
     let _ = (gpu_id, token);
