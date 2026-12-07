@@ -3304,6 +3304,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
+        // and the pins of files that mapped its video memory: those mappings are revoked before a GPU
+        // can be added at this address again (`nv_rs_rmapi_node_gpu_remove_dev` zaps them before it
+        // returns, and only a later probe adds a GPU here)
+        (&mut *node).classes.memory.unpin_gpu(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,

@@ -2929,11 +2929,21 @@ impl<A: RmAlloc> Table<A> {
 
     /// Ends the pins of `file`, which has closed: nothing maps the memory through it any more.
     pub fn unpin_file(&mut self, file: u64) {
-        if file == 0 {
-            return;
+        if file != 0 {
+            self.end_file_pins(|&(pin_file, _, _)| pin_file == file);
         }
+    }
+
+    /// Ends the files' pins on the memory of `gpu`, which is removed. The OS side revokes their
+    /// mappings before a GPU can be added at the same address, which gets the same GPU ID: its
+    /// video memory is free for it even while files of the removed one are still open.
+    pub fn unpin_gpu(&mut self, gpu: u32) {
+        self.end_file_pins(|&(_, pin_gpu, _)| pin_gpu == gpu);
+    }
+
+    fn end_file_pins(&mut self, ends: impl Fn(&(u64, u32, Backing)) -> bool) {
         for idx in 0..self.file_pins.len() {
-            if self.file_pins[idx].is_some_and(|pin| pin.0 == file) {
+            if self.file_pins[idx].as_ref().is_some_and(&ends) {
                 if let Some((_, gpu, backing)) = self.file_pins.clear_slot(idx) {
                     self.video_cache_on_remove(gpu, backing);
                     if !self.has_backing_ref(gpu, backing) {
@@ -5601,6 +5611,42 @@ mod tests {
             table.video_alloc(5, &mut block, &region).map(|v| v.offset),
             Ok(0x0040_0000)
         );
+    }
+
+    #[test]
+    fn removing_a_gpu_ends_the_file_pins_on_its_memory() {
+        let region = VideoRegion {
+            base: 0x0040_0000,
+            last: 0x0040_ffff,
+        };
+        let backing = Backing::Video {
+            offset: 0x0040_0000,
+            bytes: 0x1_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let mut table: Table = Table::new();
+        for gpu in [5, 6] {
+            let pin = table.pin_file_mapping(gpu, backing).unwrap();
+            table.set_file_pin(pin, 7);
+        }
+
+        // The file is still open, but its mappings of GPU 5 were revoked with it.
+        table.unpin_gpu(5);
+        assert!(!table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0));
+        let mut block = make_video_block(0x1_0000, 0, 0, 0);
+        assert_eq!(
+            table.video_alloc(5, &mut block, &region).map(|v| v.offset),
+            Ok(0x0040_0000)
+        );
+        assert!(table.has_backing_ref(6, backing));
+        assert_eq!(table.video_allocated_bytes(6), Ok(0x1_0000));
+
+        // Closing the file later ends only what is left.
+        table.unpin_file(7);
+        assert!(!table.has_backing_ref(6, backing));
     }
 
     #[test]
