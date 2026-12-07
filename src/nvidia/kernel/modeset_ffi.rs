@@ -38,9 +38,37 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_disp_emu() -> bool;
+    fn nv_rs_ga10x_route_trace() -> bool;
+    fn nv_rs_ga10x_note(
+        pci: *mut core::ffi::c_void,
+        what: *const u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+    );
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
+}
+
+unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
+}
+
+/// Emits a display-routing trace line when `gsp_route_trace=1` is set.
+unsafe fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+    unsafe {
+        if nv_rs_ga10x_route_trace() {
+            nv_rs_ga10x_note(
+                ptr::null_mut(),
+                what.as_ptr(),
+                u64::from(a),
+                u64::from(b),
+                u64::from(c),
+                u64::from(d),
+            );
+        }
+    }
 }
 
 /// `disp_emu` module parameter (host only): keep the emulated display path
@@ -1813,7 +1841,15 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
-        disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
+        let status = disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut());
+        trace(
+            b"disp ctrl local (cmd, size, status, handled)\0",
+            cmd,
+            params_size,
+            status.unwrap_or(0),
+            u32::from(status.is_some()),
+        );
+        status
     }
 }
 
@@ -2896,10 +2932,26 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                 }
                 Some(RmKernelOp::Alloc) => {
                     let nvos21 = (ops_cmd as *mut u8).add(8);
+                    let alloc_class = *(nvos21.add(0x0c) as *const u32);
+                    let alloc_handle = *(nvos21.add(0x08) as *const u32);
                     if let Some(status) = try_handle_disp_alloc(nvos21) {
+                        trace(
+                            b"disp alloc local (class, handle, status, handled)\0",
+                            alloc_class,
+                            alloc_handle,
+                            status,
+                            1,
+                        );
                         *(nvos21.add(0x28) as *mut u32) = status;
                         return;
                     }
+                    trace(
+                        b"disp alloc fallthrough (class, handle, 0, handled)\0",
+                        alloc_class,
+                        alloc_handle,
+                        0,
+                        0,
+                    );
                     // The generic allocator only sees its own table. A generic
                     // allocation to a handle a display object already owns
                     // would create a second object under one handle; answer

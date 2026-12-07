@@ -464,6 +464,12 @@ pub mod ctrl {
     pub const NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE: u32 = 0x0073_0401;
     pub const NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK: u32 = 0x0073_0402;
     pub const NV0073_CTRL_CMD_DFP_GET_INFO: u32 = 0x0073_1140;
+    /// `NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO` (`0x731142`, 16 bytes):
+    /// `{subDeviceInstance, displayId, flags, maxTmdsClkRateHz}`. The stock
+    /// display walk treats any non-zero status as a failure and logs
+    /// "Failure reading DP dongle info"; a native HDMI path has no DP2TMDS
+    /// dongle, so answer NV_OK with `flags == 0` (neither CAPABLE nor ATTACHED).
+    pub const NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO: u32 = 0x0073_1142;
     /// `NV0073_CTRL_DFP_FLAGS_*` from `ctrl0073dfp.h`.
     ///
     /// `NVKMS` `DpyGetStaticDfpProperties()` tests `HDMI_CAPABLE` (`+8`) to set
@@ -3414,6 +3420,21 @@ impl DisplayEngineState {
                 wr_u32(params, 0x1c, 0); // location: chip
                 Some(NV_OK)
             }
+            ctrl::NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO => {
+                // struct NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_PARAMS
+                if params.len() < 16 {
+                    return Some(NV_ERR_INVALID_ARGUMENT);
+                }
+                // The emulated connectors are native HDMI/TMDS; no DP2TMDS
+                // dongle is attached and none is capable. Clear the two output
+                // words (flags, maxTmdsClkRateHz) so the stock display walk
+                // sees a successful "no dongle" answer instead of falling
+                // through to GSP-RM, which does not own the local display
+                // object.
+                wr_u32(params, 8, 0);
+                wr_u32(params, 0x0c, 0);
+                Some(NV_OK)
+            }
             ctrl::NV0073_CTRL_CMD_DFP_GET_INFO => {
                 if params.len() < core::mem::size_of::<Nv0073DfpGetInfoParams>() {
                     return Some(NV_ERR_INVALID_ARGUMENT);
@@ -5560,6 +5581,42 @@ mod tests {
                 &mut DispIrqRegistry::new(),
             ),
             Some(NV_ERR_NOT_SUPPORTED)
+        );
+    }
+
+    #[test]
+    fn displayport_dongle_info_answers_no_dongle_without_falling_through() {
+        let mut disp = DisplayEngineState::new_headless();
+        let mut irqs = DispIrqRegistry::new();
+        disp.configure_display(ArchFamily::Ampere, 4, 0xff, 0x0f, &[]);
+
+        // struct NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_PARAMS:
+        // subDeviceInstance, displayId, flags (out), maxTmdsClkRateHz (out).
+        let mut params = [0xa5u8; 16];
+        params[0..4].copy_from_slice(&0u32.to_le_bytes());
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO,
+                &mut params,
+                &mut irqs,
+            ),
+            Some(NV_OK)
+        );
+        // Native HDMI: neither CAPABLE nor ATTACHED, no TMDS ceiling.
+        assert_eq!(u32::from_le_bytes(params[0..4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(params[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(params[12..16].try_into().unwrap()), 0);
+
+        // A short buffer is rejected instead of reading past it.
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO,
+                &mut [0u8; 12],
+                &mut irqs,
+            ),
+            Some(NV_ERR_INVALID_ARGUMENT)
         );
     }
 
