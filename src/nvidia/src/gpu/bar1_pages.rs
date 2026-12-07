@@ -23,13 +23,28 @@ pub const REGION_SHIFT: u32 = 21;
 const PER_REGION: usize = 1 << (REGION_SHIFT - PAGE_SHIFT);
 /// Regions of 2 MiB: a 256 MiB window, which one PD0 covers.
 pub const REGIONS: usize = 128;
-const PAGES: usize = REGIONS * PER_REGION;
+pub const PAGES: usize = REGIONS * PER_REGION;
 /// The frame of a page whose memory is not known: it is not taken again without being pointed.
 const UNKNOWN: u32 = u32::MAX;
 
 const MODE_UNKNOWN: u8 = 0;
 const MODE_BIG: u8 = 1;
 const MODE_TABLE: u8 = 2;
+
+impl Page {
+    /// All-zeroed backing is a valid "no page" entry.
+    const UNKNOWN: Self = Self {
+        frame: UNKNOWN,
+        refs: 0,
+    };
+}
+
+impl Region {
+    const UNKNOWN: Self = Self {
+        dirty: 0,
+        mode: MODE_UNKNOWN,
+    };
+}
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -46,9 +61,10 @@ struct Region {
     mode: u8,
 }
 
-/// Valid all-zero: no pages.
-pub struct Bar1Pages {
-    page: [Page; PAGES],
+/// Valid all-zero: no pages. `N` is the number of 64 KiB pages of the window; the
+/// hardware geometry is `REGIONS` 2 MiB regions of `PER_REGION` pages each.
+pub struct Bar1Pages<const N: usize> {
+    page: [Page; N],
     region: [Region; REGIONS],
     len: usize,
     /// Where the search for free pages starts.
@@ -76,11 +92,41 @@ pub enum Render {
     Table { entries: u32, point: bool },
 }
 
-impl Bar1Pages {
+impl<const N: usize> Default for Bar1Pages<N> {
+    /// Like [`Bar1Pages::new`], this asserts `N == PAGES`: the window geometry is
+    /// fixed by the hardware, not chosen at runtime.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Bar1Pages<N> {
+    /// A window whose `N` pages all start unknown. The const assertion is the hardware
+    /// geometry check: the page array must describe exactly `REGIONS` regions.
+    pub const fn new() -> Self {
+        assert!(N == PAGES);
+        Self {
+            page: [Page::UNKNOWN; N],
+            region: [Region::UNKNOWN; REGIONS],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    /// Bytes of BAR1 the whole window covers.
+    pub const fn capacity_bytes() -> u64 {
+        (N as u64) << PAGE_SHIFT
+    }
+
+    /// Number of 64 KiB pages in the window.
+    pub const fn pages() -> usize {
+        N
+    }
+
     /// The window has `pages` pages, which show the video memory from `first` (a multiple of 2 MiB) on 1:1 as 2 MiB
     /// pages. Once, before the first `get`. Rounded down to whole regions.
     pub fn init(&mut self, pages: usize, first: u64) {
-        let len = pages.min(PAGES) / PER_REGION * PER_REGION;
+        let len = pages.min(N) / PER_REGION * PER_REGION;
         let frame = u32::try_from(first >> PAGE_SHIFT).ok().filter(|f| {
             f.is_multiple_of(PER_REGION as u32)
                 && f.checked_add(len as u32).is_some_and(|end| end < UNKNOWN)
@@ -268,13 +314,8 @@ mod tests {
     const MIB: u64 = 1 << 20;
     const K64: u64 = 1 << 16;
 
-    fn window(bytes: u64, first: u64) -> std::boxed::Box<Bar1Pages> {
-        let mut w = std::boxed::Box::new(Bar1Pages {
-            page: [Page { frame: 0, refs: 0 }; PAGES],
-            region: [Region { dirty: 0, mode: 0 }; REGIONS],
-            len: 0,
-            next: 0,
-        });
+    fn window(bytes: u64, first: u64) -> std::boxed::Box<Bar1Pages<PAGES>> {
+        let mut w = std::boxed::Box::new(Bar1Pages::<PAGES>::new());
         w.init((bytes >> PAGE_SHIFT) as usize, first);
         w
     }

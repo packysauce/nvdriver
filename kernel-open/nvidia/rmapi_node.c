@@ -503,6 +503,12 @@ struct nv_rs_extent {
     u64 base;
     u64 last;
 };
+struct nv_rs_bar1_lease {
+    u32 gpu;
+    u64 offset;
+    u64 io_phys;
+    u64 bytes;
+};
 extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_index,
                                        u32 protection, u32 caching);
 extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
@@ -512,7 +518,7 @@ extern int nv_rs_file_map_insert_io_scatter(u64 owner, void *scatter_ptr, u64 io
 extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
 extern bool nv_rs_file_map_take(u64 owner, struct nv_rs_file_map_record *out);
 extern void *nv_rs_file_map_remove(u64 owner);
-extern u32 nv_rs_rmapi_bar1_take(u32 gpu_id, u64 phys, u64 bytes, u64 *offset, u64 *io_phys);
+extern u32 nv_rs_rmapi_bar1_take(u32 gpu_id, u64 phys, u64 bytes, struct nv_rs_bar1_lease *lease);
 extern void nv_rs_rmapi_bar1_give(u32 gpu_id, u64 io_phys, u64 bytes);
 extern u32 nv_rs_gpu_slot_activate(u32 minor, u32 gpu_id, u64 bar0, u64 bar0_size,
                                    u64 bar1, u64 bar1_size);
@@ -6810,6 +6816,7 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     struct file *target;
     struct nv_rs_rmapi_file *context;
     u64 aligned_len, taken = 0, io_phys = 0, user_addr = 0;
+    struct nv_rs_bar1_lease lease = {0};
     u32 status = 0;
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -6834,7 +6841,11 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_STATE_IN_USE;
     } else {
         /* A BAR1 shorter than video memory is pointed there. It moves by 2 MiB: the place in the page stays. */
-        status = nv_rs_rmapi_bar1_take(gpu_id, offset, length, &offset, &taken);
+        status = nv_rs_rmapi_bar1_take(gpu_id, offset, length, &lease);
+        if (!status) {
+            offset = lease.offset;
+            taken = lease.io_phys;
+        }
     }
     if (!status && !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                                  offset & PAGE_MASK, aligned_len, offset,
@@ -6877,6 +6888,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     struct nv_rs_rmapi_file *context;
     struct nv_rs_io_scatter *sc = NULL;
     u64 total_aligned = 0, first_user_addr = 0;
+    struct nv_rs_bar1_lease lease = {0};
     u32 status = 0;
     size_t i;
 
@@ -6939,9 +6951,11 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
             break;
         }
         /* A BAR1 shorter than video memory is pointed there. It moves by 2 MiB: the place in the page stays. */
-        status = nv_rs_rmapi_bar1_take(gpu_id, raw_off, seg_len, &raw_off, &taken);
+        status = nv_rs_rmapi_bar1_take(gpu_id, raw_off, seg_len, &lease);
         if (status)
             break;
+        raw_off = lease.offset;
+        taken = lease.io_phys;
         aligned_off = raw_off & PAGE_MASK;
         if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                           aligned_off, aligned_len, raw_off,

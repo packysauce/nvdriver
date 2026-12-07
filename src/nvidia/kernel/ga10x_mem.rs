@@ -20,7 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
-use nv_rs_core::gpu::bar1_pages::{Bar1Pages, Render, PAGE_SHIFT, REGIONS, REGION_SHIFT};
+use nv_rs_core::gpu::bar1_pages::{Bar1Pages, Render, PAGE_SHIFT, PAGES, REGIONS, REGION_SHIFT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::mmu_v3;
 
@@ -145,7 +145,7 @@ pub(crate) struct Ga10xMem {
     pub bar1_doorbell: u64,
     /// BAR1 shorter than video memory: what the 64 KiB pages from BAR1 `bar1_mapped` on show, the PD0 page, and the
     /// tables of 64 KiB pages (0x100 bytes per 2 MiB, in the order of the regions) to change that.
-    bar1_pages: Bar1Pages,
+    bar1_pages: Bar1Pages<{ PAGES }>,
     bar1_pd0: u64,
     bar1_tables: u64,
     /// The 2 MiB after the pages, kept for `zero`: where they are in BAR1. 0: no pages.
@@ -833,6 +833,8 @@ impl Ga10xMem {
     fn bar1_render(&mut self, page: usize, pages: usize) -> Result<(), i32> {
         // What was written through these pages before has to arrive before they move: inside the GPU a write to BAR0 can
         // overtake one to BAR1.
+        // SAFETY: `self.regs.0` is the live PCI device's BAR0 mapping; the helper only
+        // flushes outstanding BAR1 writes through it.
         let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
         if rc != 0 {
             return Err(rc);
@@ -875,6 +877,8 @@ impl Ga10xMem {
     #[inline(never)]
     fn bar1_point(&self, va: u64, phys: u64, n: u64) -> Result<(), i32> {
         // As in `bar1_render`.
+        // SAFETY: `self.regs.0` is the live PCI device's BAR0 mapping; the helper only
+        // flushes outstanding BAR1 writes through it.
         let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
         if rc != 0 {
             return Err(rc);
@@ -916,6 +920,8 @@ impl Ga10xMem {
                 Err(_) => None,
             };
             let done = window.is_some_and(|window| {
+                // SAFETY: `self.regs.0` is the live PCI device; `window`/`len` are a
+                // BAR1 range this GPU's page table currently shows.
                 let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
                 self.bar1_give(window, len);
                 rc == 0
