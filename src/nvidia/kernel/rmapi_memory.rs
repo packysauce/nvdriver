@@ -1601,52 +1601,63 @@ pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRe
     }
 }
 
-/// For `nv_rs_rmapi_os_map_video` and its scatter variant: where one extent of video memory, already offset by the GPU's
-/// identity base, is in BAR1 (`out`) and on the bus (`io_phys`, for `nv_rs_rmapi_bar1_give`; 0 when there is nothing to
-/// give back). Returns the RM status. The caller holds the node lock.
+/// For `nv_rs_rmapi_os_map_video` and its scatter variant: one extent of video memory,
+/// already offset by the GPU's identity base, as a BAR1 lease. The caller stores the
+/// returned lease and hands it back to `nv_rs_rmapi_bar1_give`.
+///
+/// # Safety
+/// `lease` must be valid for one `Bar1Lease` write, and the caller must hold the node
+/// lock. The lease is only valid until it is given back.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     gpu: u32,
     phys: u64,
     bytes: u64,
-    out: *mut u64,
-    io_phys: *mut u64,
+    lease: *mut nv_rs_abi::Bar1Lease,
 ) -> u32 {
+    if lease.is_null() {
+        return nv_rs_core::rmapi::status::INVALID_POINTER.0;
+    }
     #[cfg(not(nv_rs_edu_guest))]
-    let at = crate::gsp_route::bar1_take(gpu, phys, bytes).unwrap_or(Ok(phys));
+    let taken = crate::gsp_route::bar1_take_lease(gpu, phys, bytes).unwrap_or(Ok(nv_rs_abi::Bar1Lease {
+        gpu,
+        offset: phys,
+        io_phys: crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + phys),
+        bytes,
+    }));
     #[cfg(nv_rs_edu_guest)]
-    let at: Result<u64, NvStatus> = {
-        let _ = (gpu, bytes);
-        Ok(phys)
-    };
-    match at {
-        Ok(at) => {
-            #[cfg(not(nv_rs_edu_guest))]
-            let bus = crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + at);
-            #[cfg(nv_rs_edu_guest)]
-            let bus = 0;
-            unsafe {
-                *out = at;
-                *io_phys = bus;
-            }
+    let taken: Result<nv_rs_abi::Bar1Lease, NvStatus> = Ok(nv_rs_abi::Bar1Lease {
+        gpu,
+        offset: phys,
+        io_phys: 0,
+        bytes,
+    });
+    match taken {
+        Ok(value) => {
+            // SAFETY: checked non-null above; the caller owns the lease storage.
+            unsafe { lease.write(value) };
             0
         }
         Err(error) => error.0,
     }
 }
 
-/// The end of a use of BAR1 (`io_phys`: its bus address) that `nv_rs_rmapi_bar1_take` began. Ignores every other
-/// address. The caller holds the node lock.
+/// Ends a lease returned by `nv_rs_rmapi_bar1_take`. `gpu`, `io_phys` and `bytes`
+/// must be the values from that lease; any other address is ignored. The caller holds
+/// the node lock.
+///
+/// # Safety
+/// `io_phys` and `bytes` must name a live lease returned by
+/// `nv_rs_rmapi_bar1_take`, and the caller must hold the node lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
-    #[cfg(not(nv_rs_edu_guest))]
-    if let Some(offset) =
-        crate::gsp_route::bar1_phys(gpu).and_then(|bar1| io_phys.checked_sub(bar1))
-    {
-        crate::gsp_route::bar1_give(gpu, offset, bytes);
-    }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (gpu, io_phys, bytes);
+    let lease = nv_rs_abi::Bar1Lease {
+        gpu,
+        offset: 0,
+        io_phys,
+        bytes,
+    };
+    crate::gsp_route::bar1_give_lease(lease);
 }
 
 #[unsafe(no_mangle)]
