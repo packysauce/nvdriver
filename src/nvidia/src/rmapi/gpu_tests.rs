@@ -8201,7 +8201,7 @@ fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
             status::NOT_SUPPORTED
         }
         fn flush_gpu_cache(&mut self, _: u32) {}
-        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
         fn unmap_video(&mut self, _: u32, _: u64) {}
@@ -8307,7 +8307,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
             status::OK
         }
         fn flush_gpu_cache(&mut self, _: u32) {}
-        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
         fn unmap_video(&mut self, _: u32, _: u64) {}
