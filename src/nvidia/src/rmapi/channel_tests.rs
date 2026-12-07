@@ -398,8 +398,12 @@ pub(super) struct TestOs {
     pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
-    /// Parts of BAR1 that kernel mappings hold.
-    pub windows: i32,
+    /// Parts of BAR1 that kernel mappings hold, as (GPU, BAR1 offset, length), the ones
+    /// given back, and the offsets the kernel mapped.
+    pub windows: Vec<(u32, u64, u64)>,
+    pub given: Vec<(u32, u64, u64)>,
+    pub kernel_mapped: Vec<u64>,
+    taken: u64,
     pub unmapped_io: u32,
 }
 
@@ -487,14 +491,20 @@ impl OsMemory for TestOs {
     }
 
     fn unmap_video(&mut self, _: u32, _: u64) {}
-    fn take_video_window(&mut self, _: u32, phys: u64, _: u64) -> Result<u64, NvStatus> {
-        self.windows += 1;
-        Ok(phys)
+    fn take_video_window(&mut self, gpu: u32, phys: u64, length: u64) -> Result<u64, NvStatus> {
+        // Not where the memory is, and different for each window.
+        self.taken += 1;
+        let at = 0x4000_0000 * self.taken + (phys & 0xfff);
+        self.windows.push((gpu, at, length));
+        Ok(at)
     }
-    fn give_video_window(&mut self, _: u32, _: u64, _: u64) {
-        self.windows -= 1;
+    fn give_video_window(&mut self, gpu: u32, at: u64, length: u64) {
+        let held = self.windows.iter().position(|&w| w == (gpu, at, length));
+        self.windows.remove(held.expect("a window that is held"));
+        self.given.push((gpu, at, length));
     }
     fn kernel_map_video(&mut self, _: u32, offset: u64, _: u64) -> Result<u64, NvStatus> {
+        self.kernel_mapped.push(offset);
         Ok(0xffff_c900_0000_0000 + offset)
     }
     fn kernel_unmap_io(&mut self, _: u64) {
@@ -4569,7 +4579,9 @@ fn kernel_channel_mappings_give_their_bar1_window_back() {
 
     // Unmapped: the channel is not a memory object, the window still comes back.
     let address = map(&mut world);
-    assert_eq!(world.os.windows, 1);
+    let first = world.os.windows.clone();
+    assert_eq!(first.len(), 1);
+    assert_eq!(world.os.kernel_mapped, [first[0].1]);
     let mut unmap = [0u8; 0x20];
     put(&mut unmap, 0, client);
     put(&mut unmap, 4, DEVICE);
@@ -4577,14 +4589,24 @@ fn kernel_channel_mappings_give_their_bar1_window_back() {
     unmap[16..24].copy_from_slice(&address.to_le_bytes());
     let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
     assert_eq!((rc, word(&reply, 24)), (0, 0));
-    assert_eq!((world.os.windows, world.os.unmapped_io), (0, 1));
+    assert_eq!(world.os.unmapped_io, 1);
+    assert_eq!(
+        (world.os.windows.as_slice(), world.os.given.as_slice()),
+        (&[][..], &first[..])
+    );
 
     // Still mapped when the channel is freed.
     map(&mut world);
     map(&mut world);
-    assert_eq!(world.os.windows, 2);
+    let held = world.os.windows.clone();
+    assert_eq!(held.len(), 2);
+    assert_eq!(world.os.kernel_mapped[1..], [held[0].1, held[1].1]);
     assert_eq!(world.free(CH0), 0);
-    assert_eq!((world.os.windows, world.os.unmapped_io), (0, 3));
+    assert_eq!(world.os.unmapped_io, 3);
+    assert!(world.os.windows.is_empty());
+    let mut given = world.os.given[1..].to_vec();
+    given.sort_unstable();
+    assert_eq!(given, held);
 }
 
 #[test]
