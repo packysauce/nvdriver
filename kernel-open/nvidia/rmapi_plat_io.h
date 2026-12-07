@@ -5,6 +5,8 @@
 /* Platform GPU BAR IO VMA tracking and removal-time revocation shared by
  * rmapi_node.c and host fixture tests. The includer must provide:
  *   static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation);
+ *   static bool nv_rs_rmapi_bar_node_live(int gpu, unsigned int generation);
+ * PCI BAR mappings are tracked here too (see nv_rs_rmapi_bar_io_track).
  */
 
 struct nv_rs_plat_io_vma {
@@ -17,6 +19,8 @@ struct nv_rs_plat_io_vma {
     u64 io_phys;
     u64 io_bytes;
     bool revoked;
+    /* Set for a mapping filled when it was made (PCI BARs): its address space, held with mmgrab(). */
+    struct mm_struct *mm;
 };
 
 static DEFINE_MUTEX(nv_rs_rmapi_plat_io_lock);
@@ -31,6 +35,13 @@ static void nv_rs_plat_io_vma_unlink_locked(struct kref *kref)
     struct nv_rs_plat_io_vma *map = container_of(kref, struct nv_rs_plat_io_vma, refcount);
 
     list_del_init(&map->link);
+}
+
+static void nv_rs_plat_io_vma_free(struct nv_rs_plat_io_vma *map)
+{
+    if (map->mm)
+        mmdrop(map->mm);
+    kfree(map);
 }
 
 static void nv_rs_rmapi_plat_io_vma_open(struct vm_area_struct *vma)
@@ -52,7 +63,7 @@ static void nv_rs_rmapi_plat_io_vma_close(struct vm_area_struct *vma)
     released = kref_put(&map->refcount, nv_rs_plat_io_vma_unlink_locked);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     if (released)
-        kfree(map);
+        nv_rs_plat_io_vma_free(map);
 }
 
 static vm_fault_t nv_rs_rmapi_plat_io_fault(struct vm_fault *vmf)
@@ -64,7 +75,8 @@ static vm_fault_t nv_rs_rmapi_plat_io_fault(struct vm_fault *vmf)
     if (!map)
         return VM_FAULT_SIGBUS;
     mutex_lock(&nv_rs_rmapi_plat_io_lock);
-    if (!map->revoked && map->gpu >= 0 && map->gpu < NV_RS_RMAPI_MAX_GPUS &&
+    /* A filled mapping only faults once revoked. */
+    if (!map->revoked && !map->mm && map->gpu >= 0 && map->gpu < NV_RS_RMAPI_MAX_GPUS &&
         vmf->pgoff >= map->pgoff) {
         u64 off = (u64)(vmf->pgoff - map->pgoff) << PAGE_SHIFT;
 
@@ -123,6 +135,67 @@ static int nv_rs_rmapi_plat_io_mmap_setup(struct file *file, struct vm_area_stru
     return 0;
 }
 
+/*
+ * Tracks a PCI BAR mapping that the caller fills with remap_pfn_range() once this returns 0:
+ * inserting pages at fault time would lose the write-combined type without a reserved memtype.
+ * GPU removal revokes it like a platform mapping, and it faults closed afterwards. Checking
+ * that the GPU is live under the lock orders this against the revoker, which marks the GPU
+ * dead first; the revoker then waits for the mmap_lock of @vma's address space, so the
+ * mapping is filled and linked into the file before it is zapped. On a failure after this,
+ * the caller ends the tracking with nv_rs_rmapi_bar_io_untrack().
+ */
+static int nv_rs_rmapi_bar_io_track(struct file *file, struct vm_area_struct *vma, int gpu,
+                                    unsigned int generation, u64 io_bytes)
+{
+    u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+    struct nv_rs_plat_io_vma *map = kzalloc(sizeof(*map), GFP_KERNEL);
+
+    if (!map)
+        return -ENOMEM;
+    mutex_lock(&nv_rs_rmapi_plat_io_lock);
+    if (!nv_rs_rmapi_bar_node_live(gpu, generation)) {
+        mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        kfree(map);
+        return -ENODEV;
+    }
+    if (!pages || pages > (MAX_LFS_FILESIZE >> PAGE_SHIFT) ||
+        nv_rs_rmapi_plat_io_next_pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) - pages) {
+        mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        kfree(map);
+        return -ENOMEM;
+    }
+    kref_init(&map->refcount);
+    map->file = file;
+    map->gpu = gpu;
+    map->generation = generation;
+    map->pgoff = nv_rs_rmapi_plat_io_next_pgoff;
+    nv_rs_rmapi_plat_io_next_pgoff += pages;
+    map->io_bytes = io_bytes;
+    map->mm = vma->vm_mm;
+    mmgrab(map->mm);
+    list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
+    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    vma->vm_pgoff = map->pgoff;
+    vma->vm_private_data = map;
+    vma->vm_ops = &nv_rs_rmapi_plat_io_vm_operations;
+    return 0;
+}
+
+/* Ends the tracking nv_rs_rmapi_bar_io_track() began, for an mmap that failed after it. */
+static void nv_rs_rmapi_bar_io_untrack(struct vm_area_struct *vma)
+{
+    struct nv_rs_plat_io_vma *map = vma->vm_private_data;
+
+    if (!map)
+        return;
+    mutex_lock(&nv_rs_rmapi_plat_io_lock);
+    list_del_init(&map->link);
+    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    vma->vm_private_data = NULL;
+    vma->vm_ops = NULL;
+    nv_rs_plat_io_vma_free(map);
+}
+
 #ifdef __KERNEL__
 static inline struct file *nv_rs_plat_io_try_get_file(struct file *file)
 {
@@ -158,7 +231,7 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *file)
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     list_for_each_entry_safe(map, tmp, &orphans, link) {
         list_del_init(&map->link);
-        kfree(map);
+        nv_rs_plat_io_vma_free(map);
     }
 }
 
@@ -166,6 +239,7 @@ static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, unsigned int generation)
 {
     for (;;) {
         struct nv_rs_plat_io_vma *map, *target = NULL;
+        struct mm_struct *mm = NULL;
         struct file *file = NULL;
         loff_t start = 0, len = 0;
 
@@ -178,6 +252,9 @@ static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, unsigned int generation)
                     continue;
                 start = (loff_t)map->pgoff << PAGE_SHIFT;
                 len = (loff_t)map->io_bytes;
+                mm = map->mm;
+                if (mm)
+                    mmgrab(mm);
                 target = map;
                 break;
             }
@@ -185,7 +262,14 @@ static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, unsigned int generation)
         mutex_unlock(&nv_rs_rmapi_plat_io_lock);
         if (!target)
             break;
+        if (mm) {
+            /* A filled mapping whose mmap is still running is linked once its lock is free. */
+            mmap_read_lock(mm);
+            mmap_read_unlock(mm);
+        }
         unmap_mapping_range(file->f_mapping, start, len, 1);
+        if (mm)
+            mmdrop(mm);
         fput(file);
     }
 }

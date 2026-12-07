@@ -75,7 +75,14 @@ struct vm_operations_struct {
     void (*close)(struct vm_area_struct *);
     vm_fault_t (*fault)(struct vm_fault *);
 };
+struct mm_struct { int count; int lock_waits; };
+static inline void mmgrab(struct mm_struct *mm) { mm->count++; }
+static inline void mmdrop(struct mm_struct *mm) { assert(mm->count > 0); mm->count--; }
+static inline void mmap_read_lock(struct mm_struct *mm) { mm->lock_waits++; }
+static inline void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
+
 struct vm_area_struct {
+    struct mm_struct *vm_mm;
     unsigned long vm_start;
     unsigned long vm_end;
     unsigned long vm_pgoff;
@@ -139,7 +146,59 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
     return gpu == 0 && nv_rs_mock_plat_node_is_live && generation == nv_rs_mock_plat_node_gen;
 }
 
+static bool nv_rs_mock_bar_node_is_live;
+static bool nv_rs_rmapi_bar_node_live(int gpu, unsigned int generation)
+{
+    return gpu == 1 && nv_rs_mock_bar_node_is_live && generation == 3;
+}
+
 #include "rmapi_plat_io.h"
+
+/* PCI BAR mappings are filled at mmap time and only tracked, so removal can zap them. */
+static void test_pci_bar_io_vma_revocation(void)
+{
+    struct address_space mapping = { 0 };
+    struct mm_struct mm = { 0 };
+    struct file f = { .f_mapping = &mapping, .refs = 1 };
+    struct vm_area_struct vma = { .vm_mm = &mm, .vm_start = 0x50000, .vm_end = 0x53000 };
+    struct vm_area_struct vma_failed = { .vm_mm = &mm, .vm_start = 0x60000, .vm_end = 0x61000 };
+    struct vm_area_struct vma_late = { .vm_mm = &mm, .vm_start = 0x70000, .vm_end = 0x71000 };
+    struct vm_fault vmf;
+    int inserts = nv_rs_mock_pfn_inserts, zaps = nv_rs_mock_zap_count;
+
+    nv_rs_mock_bar_node_is_live = true;
+    assert(nv_rs_rmapi_bar_io_track(&f, &vma, 1, 4, 0x3000) == -ENODEV);
+    assert(nv_rs_rmapi_bar_io_track(&f, &vma, 1, 3, 0x3000) == 0);
+    assert(vma.vm_pgoff >= (1UL << 20));
+    assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
+    assert(mm.count == 1);
+
+    /* The caller's fill failed: the tracking ends with it. */
+    assert(nv_rs_rmapi_bar_io_track(&f, &vma_failed, 1, 3, 0x1000) == 0);
+    nv_rs_rmapi_bar_io_untrack(&vma_failed);
+    assert(!vma_failed.vm_private_data && !vma_failed.vm_ops);
+    assert(mm.count == 1);
+
+    /* Filled at mmap time: a fault before removal does not fill it again. */
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start, .pgoff = vma.vm_pgoff };
+    assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
+    assert(nv_rs_mock_pfn_inserts == inserts);
+
+    /* Removal zaps the whole mapping after waiting for its address space's mmap_lock. */
+    nv_rs_mock_bar_node_is_live = false;
+    nv_rs_rmapi_revoke_gpu_plat_io(1, 3);
+    assert(nv_rs_mock_zap_count == zaps + 1);
+    assert(nv_rs_mock_zaps[zaps].mapping == &mapping &&
+           nv_rs_mock_zaps[zaps].start == (loff_t)vma.vm_pgoff * (loff_t)PAGE_SIZE &&
+           nv_rs_mock_zaps[zaps].len == 0x3000);
+    assert(mm.lock_waits == 1 && mm.count == 1 && f.refs == 1);
+    assert(nv_rs_rmapi_bar_io_track(&f, &vma_late, 1, 3, 0x1000) == -ENODEV);
+
+    vma.vm_ops->close(&vma);
+    assert(mm.count == 0);
+    assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
+    assert(nv_rs_mock_vma_allocs == 0);
+}
 
 static void test_platform_io_vma_revocation(void)
 {
@@ -888,6 +947,7 @@ int main(void) {
     assert(nv_rs_mock_plat_registered == 0);
     test_platform_hwmon_live_poll();
     test_platform_io_vma_revocation();
+    test_pci_bar_io_vma_revocation();
     printf("platform_driver.c host fixture: PASS\n");
     return 0;
 }

@@ -44,6 +44,7 @@
 #define NV_RS_FIRMWARE_SCREEN (&screen_info)
 #endif
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/seq_file.h>
@@ -8855,6 +8856,21 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
     return live;
 }
 
+/* The GPU of a BAR mapping, PCI or platform, is still the one the file was opened on. */
+static bool nv_rs_rmapi_bar_node_live(int gpu, unsigned int generation)
+{
+    unsigned long flags;
+    bool live;
+
+    if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
+        return false;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    live = nv_rs_rmapi_gpu_nodes[gpu].live &&
+           nv_rs_rmapi_gpu_nodes[gpu].generation == generation;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
+}
+
 #include "rmapi_plat_io.h"
 
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
@@ -8940,12 +8956,13 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
-        if (mapping.alloc_ptr) {
+        /* Revoked when the GPU is removed: the replacement may point BAR1 elsewhere. */
+        rc = nv_rs_rmapi_bar_io_track(file, vma, context->gpu, context->generation, size);
+        if (!rc && mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             unsigned long cur_addr = vma->vm_start;
             unsigned long rem = size;
             u32 seg_i;
-            rc = 0;
             for (seg_i = 0; seg_i < sc->count && rem > 0; seg_i++) {
                 unsigned long take = (unsigned long)min_t(u64, rem, sc->segs[seg_i].io_bytes);
                 rc = remap_pfn_range(vma, cur_addr, sc->segs[seg_i].io_phys >> PAGE_SHIFT,
@@ -8957,10 +8974,12 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             }
             if (!rc && rem != 0)
                 rc = -ERANGE;
-        } else {
+        } else if (!rc) {
             rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
                                  size, vma->vm_page_prot);
         }
+        if (rc)
+            nv_rs_rmapi_bar_io_untrack(vma);
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)
