@@ -3708,6 +3708,91 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
 static mut FREED_MAP_INDICES: [u8; crate::modeset_ffi::KERNEL_MAP_SLOTS] =
     [0u8; crate::modeset_ffi::KERNEL_MAP_SLOTS];
 
+/// Records a successful `NVOS33 MAP_MEMORY` in the display-engine mapping
+/// registry. Called both when the node executes the map itself and when
+/// `gsp_route::pre` forwards it to GSP-RM and returns early; the kernel VA and
+/// status are in the same parameter block on both paths.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn note_kernel_map(node: &Node, owner: u64, top: &[u8], escape: u32) {
+    unsafe {
+        if top.len() < 0x30 {
+            return;
+        }
+        let status_ok = nv_rs_core::rmapi::node::status_offset(escape, top.len()).is_some_and(
+            |offset| {
+                offset + 4 <= top.len()
+                    && u32::from_le_bytes([
+                        top[offset],
+                        top[offset + 1],
+                        top[offset + 2],
+                        top[offset + 3],
+                    ]) == 0
+            },
+        );
+        if !status_ok {
+            return;
+        }
+        let base = top.as_ptr();
+        let h_client = ptr::read_unaligned(base as *const u32);
+        let h_memory = ptr::read_unaligned(base.add(0x08) as *const u32);
+        let len = ptr::read_unaligned(base.add(0x18) as *const u64);
+        let va = ptr::read_unaligned(base.add(0x20) as *const u64);
+        if va == 0 {
+            return;
+        }
+        crate::modeset_ffi::trace(
+            b"note_kernel_map entry (mem, len_lo, va_lo, 0)\0",
+            h_memory,
+            len as u32,
+            va as u32,
+            0,
+        );
+        let (mut object_len, kernel_mapped) = node
+            .classes
+            .memory
+            .find(h_client, h_memory)
+            .map_or((0, false), |o| {
+                (
+                    if o.logical_size != 0 {
+                        o.logical_size
+                    } else {
+                        o.size
+                    },
+                    matches!(
+                        o.backing,
+                        nv_rs_core::rmapi::memory::Backing::System {
+                            kernel_mapped: true,
+                            ..
+                        }
+                    ),
+                )
+            });
+        if object_len == 0 {
+            // NVKMS duplicates the notification surface per subdevice and
+            // maps the whole 0x4200 bytes. The duplicate can be a class
+            // object with no Memory entry, so the object table has no size to
+            // offer; the mapping is the whole surface and is exactly the size
+            // `KernelMap::is_notify_surface` requires. Kernel-client only.
+            object_len = len;
+        }
+        // The 0x4200 surface is mapped out of a larger channel page on this
+        // base, so use the mapping length for the surface identity.
+        let notifier = len == nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES
+            || object_len == nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES
+            || kernel_mapped;
+        crate::modeset_ffi::trace(
+            b"note_kernel_map register (object_len, notifier, mem, 0)\0",
+            object_len as u32,
+            u32::from(notifier),
+            h_memory,
+            0,
+        );
+        crate::modeset_ffi::note_kernel_mapping(
+            owner, h_client, 0, h_memory, va, len, object_len, notifier,
+        );
+    }
+}
+
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
 /// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
 ///
@@ -3781,7 +3866,16 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             control_node,
         };
         let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
-            Step::Finish(_) => return,
+            Step::Finish(status) => {
+                crate::modeset_ffi::trace(
+                    b"kernel op finished in prepare (op, escape, status, 0)\0",
+                    op,
+                    escape,
+                    status as u32,
+                    0,
+                );
+                return;
+            }
             Step::Copy { address, len } => (address as *mut u8, len),
         };
         let params = if !params_ptr.is_null() && params_len != 0 {
@@ -3798,9 +3892,21 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         #[cfg(not(nv_rs_edu_guest))]
         {
             if crate::ga10x::any_active() {
-                if crate::gsp_route::pre(&mut *node, MODESET_OWNER, escape, top, params, nested)
-                    .is_some()
+                if let Some(status) =
+                    crate::gsp_route::pre(&mut *node, MODESET_OWNER, escape, top, params, nested)
                 {
+                    crate::modeset_ffi::trace(
+                        b"kernel op forwarded (op, escape, status, 0)\0",
+                        op,
+                        escape,
+                        status as u32,
+                        0,
+                    );
+                    // The forwarded map still has to reach the display-engine
+                    // registry; `pre` wrote the VA/status into `top`.
+                    if op == 0x21 {
+                        note_kernel_map(&*node, MODESET_OWNER, top, escape);
+                    }
                     return;
                 }
             }
@@ -3961,43 +4067,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         ]) == 0
                 });
             if op == 0x21 {
-                let va = ptr::read_unaligned(blk.add(0x20) as *const u64);
-                let len = ptr::read_unaligned(blk.add(0x18) as *const u64);
-                // The object's own allocation size decides whether this mapping can be a
-                // notification surface; the caller-supplied mapping length cannot.
-                let (object_len, notifier) = (&*node)
-                    .classes
-                    .memory
-                    .find(h_client, h_memory)
-                    .map_or((0, false), |o| {
-                        let object_len = if o.logical_size != 0 {
-                            o.logical_size
-                        } else {
-                            o.size
-                        };
-                        // NVKMS allocates the notification surface as a
-                        // 0x4200-byte object and maps it. On this base the
-                        // alloc does not carry `kernel_mapped`, so use the
-                        // object's own size (the same exact size
-                        // `KernelMap::is_notify_surface` requires) as the
-                        // identity, and keep the kernel-mapped flag as a
-                        // secondary signal.
-                        let notifier = object_len
-                            == nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES
-                            || matches!(
-                                o.backing,
-                                nv_rs_core::rmapi::memory::Backing::System {
-                                    kernel_mapped: true,
-                                    ..
-                                }
-                            );
-                        (object_len, notifier)
-                    });
-                if status_ok && va != 0 {
-                    crate::modeset_ffi::note_kernel_mapping(
-                        owner, h_client, 0, h_memory, va, len, object_len, notifier,
-                    );
-                }
+                note_kernel_map(&*node, owner, top, escape);
             } else if status_ok && (op == 0x22 || op == 0x00) {
                 // 0x22 is NVOS34 CPU unmap: retire exactly that VA. 0x00 is free:
                 // the object's CPU mappings are gone. 0x2f is NVOS47 DMA unmap and
