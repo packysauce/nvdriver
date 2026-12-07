@@ -4506,6 +4506,34 @@ fn freed_video_memory_is_not_reused_while_a_file_maps_it() {
 }
 
 #[test]
+fn a_channel_mapping_stays_inside_its_userd_allocation() {
+    let mut world = World::new();
+    let client = world.client;
+    let who = world.who;
+    world.compute_group(TSG, SHARE);
+    // The slot is the last 512 bytes of the 2 MiB USERD allocation.
+    let params = ChannelParams {
+        userd_offset: 0x20_0000 - fifo::USERD_BYTES as u64,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let map = |world: &mut World, length: u64| {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, CH0);
+        map[24..32].copy_from_slice(&length.to_le_bytes());
+        put(&mut map, 48, 17);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!(rc, 0);
+        word(&reply, 40)
+    };
+    // A page from the slot would end 3.5 KiB past the allocation.
+    assert_eq!(map(&mut world, 0x1000), status::INVALID_LIMIT.0);
+    assert_eq!(map(&mut world, fifo::USERD_BYTES as u64), 0);
+}
+
+#[test]
 fn kernel_channel_mappings_give_their_bar1_window_back() {
     let mut world = World::bare();
     world.who = Caller {

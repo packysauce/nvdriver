@@ -1303,7 +1303,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if channel.internal_userd {
                         crate::fifo::USERD_BYTES as u64
                     } else {
-                        0x1000
+                        // Not past the client's allocation: the slot may sit in its last 4 KiB.
+                        let left = channel.userd_end.saturating_sub(channel.userd & !0x1ff);
+                        if left < crate::fifo::USERD_BYTES as u64 {
+                            return status::INVALID_ADDRESS;
+                        }
+                        left.min(0x1000)
                     }
                 };
                 memory::Object {
