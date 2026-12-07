@@ -2306,20 +2306,13 @@ impl DisplayEngineState {
     /// sends `2` on the enable path and `1` on the disable path).
     pub fn handle_disp_power_ctrl(&mut self, value: u32) -> u32 {
         match value {
-            // The RM rejects a repeated transition (`subdevice +0x6b1` sticky
-            // bit); match that status instead of hiding a caller-side bug.
-            2 => {
-                if self.disp_power_enabled {
-                    return NV_ERR_INVALID_ARGUMENT;
-                }
-                self.disp_power_enabled = true;
-                NV_OK
-            }
-            1 => {
-                if !self.disp_power_enabled {
-                    return NV_ERR_INVALID_ARGUMENT;
-                }
-                self.disp_power_enabled = false;
+            // Idempotent: a device-allocation failure can leave the previous
+            // "on" in place and the retry sends "on" again. Rejecting the
+            // repeat latches every later attempt out with INVALID_ARGUMENT,
+            // which is how the emulated KMS device stopped coming up. The
+            // GSP route accepts 1/2 unconditionally; match it.
+            2 | 1 => {
+                self.disp_power_enabled = value == 2;
                 NV_OK
             }
             // Diagnostic encoding: the status surfaces in the bridge trace so an
@@ -4589,10 +4582,14 @@ mod tests {
         // are surfaced as 0x1000|value so a live trace identifies them.
         assert_eq!(disp.handle_disp_power_ctrl(2), NV_OK);
         assert!(disp.disp_power_enabled);
-        assert_eq!(disp.handle_disp_power_ctrl(2), NV_ERR_INVALID_ARGUMENT);
+        // Repeated transitions are idempotent: a failed device allocation is
+        // retried with "on" before it managed to send "off".
+        assert_eq!(disp.handle_disp_power_ctrl(2), NV_OK);
+        assert!(disp.disp_power_enabled);
         assert_eq!(disp.handle_disp_power_ctrl(1), NV_OK);
         assert!(!disp.disp_power_enabled);
-        assert_eq!(disp.handle_disp_power_ctrl(1), NV_ERR_INVALID_ARGUMENT);
+        assert_eq!(disp.handle_disp_power_ctrl(1), NV_OK);
+        assert!(!disp.disp_power_enabled);
         assert_eq!(disp.handle_disp_power_ctrl(0), 0x1000);
         assert_eq!(disp.handle_disp_power_ctrl(3), 0x1003);
     }
