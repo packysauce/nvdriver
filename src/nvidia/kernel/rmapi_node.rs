@@ -3976,20 +3976,28 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .memory
                     .find(h_client, h_memory)
                     .map_or((0, false), |o| {
-                        (
-                            if o.logical_size != 0 {
-                                o.logical_size
-                            } else {
-                                o.size
-                            },
-                            matches!(
+                        let object_len = if o.logical_size != 0 {
+                            o.logical_size
+                        } else {
+                            o.size
+                        };
+                        // NVKMS allocates the notification surface as a
+                        // 0x4200-byte object and maps it. On this base the
+                        // alloc does not carry `kernel_mapped`, so use the
+                        // object's own size (the same exact size
+                        // `KernelMap::is_notify_surface` requires) as the
+                        // identity, and keep the kernel-mapped flag as a
+                        // secondary signal.
+                        let notifier = object_len
+                            == nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES
+                            || matches!(
                                 o.backing,
                                 nv_rs_core::rmapi::memory::Backing::System {
                                     kernel_mapped: true,
                                     ..
                                 }
-                            ),
-                        )
+                            );
+                        (object_len, notifier)
                     });
                 if status_ok && va != 0 {
                     crate::modeset_ffi::note_kernel_mapping(
