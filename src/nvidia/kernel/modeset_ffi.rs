@@ -56,7 +56,7 @@ unsafe extern "C" {
 }
 
 /// Emits a display-routing trace line when `gsp_route_trace=1` is set.
-unsafe fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+pub(crate) unsafe fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     unsafe {
         if nv_rs_ga10x_route_trace() {
             nv_rs_ga10x_note(

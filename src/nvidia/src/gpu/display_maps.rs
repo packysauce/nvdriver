@@ -70,15 +70,17 @@ impl KernelMap {
         generation: 0,
     };
 
-    /// A confirmed display notification surface: the RM memory object itself
-    /// is a notification-surface-sized allocation and the mapping covers it.
-    /// The caller-supplied mapping length never decides this on its own.
+    /// A confirmed display notification surface: the mapping covers the
+    /// notification-surface bytes and the object is at least that large.
+    /// NVKMS maps the 0x4200 surface out of a larger channel page on this base
+    /// (0x10000), so the object's total allocation need not equal 0x4200; a
+    /// small object with an oversized mapping is still rejected.
     pub const fn is_notify_surface(&self) -> bool {
         self.active
             && self.notifier
             && self.va != 0
-            && self.object_len == NOTIFY_SURFACE_BYTES
             && self.map_len >= NOTIFY_SURFACE_BYTES
+            && self.object_len >= self.map_len
     }
 }
 
@@ -333,6 +335,21 @@ mod tests {
                 page[at..at + 4].copy_from_slice(&NOTIFY_DONE.to_ne_bytes());
             }
         });
+    }
+
+    #[test]
+    fn notifier_surface_mapped_out_of_a_larger_channel_page_is_published() {
+        let mut maps: KernelMaps<8> = KernelMaps::default();
+        let mut page = [0u8; 0x10000];
+        let va = page.as_ptr() as u64;
+        // The base maps the 0x4200 surface out of a 0x10000 channel page.
+        assert!(maps.register(OWNER, 0x1000, 0, 7, va, NOTIFY_SURFACE_BYTES, 0x10000, true));
+        assert_eq!(maps.notifier_count(), 1);
+        publish_words(&maps, &mut page);
+        assert_eq!(
+            u32::from_ne_bytes(page[0..4].try_into().unwrap()),
+            NOTIFY_DONE
+        );
     }
 
     #[test]
