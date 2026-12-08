@@ -66,6 +66,16 @@ pub struct Taken {
     pub pointed: bool,
 }
 
+/// What a new boot of the GPU does with the tracker kept from its last one (`Bar1Pages::at_boot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtBoot {
+    /// Every page is pointed back at what it showed: `redraw`, then `render` every region.
+    Restore,
+    /// The pages cannot come back, so BAR1 `[first, first + bytes)`, where they were, points at nothing: a mapping of
+    /// them kept across the restart must not reach other video memory.
+    Hole { first: u64, bytes: u64 },
+}
+
 /// How to write a region's directory entry and table after `get` pointed pages in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Render {
@@ -117,6 +127,24 @@ impl Bar1Pages {
         for r in &mut self.region[..self.len / PER_REGION] {
             r.mode = MODE_UNKNOWN;
         }
+    }
+
+    /// What a new boot whose window has `pages` pages from `first` on does with this tracker, kept from the last boot.
+    /// `tables`: the new boot has page tables for them (false: they could not be allocated, or it has no pages).
+    pub fn at_boot(&self, pages: usize, first: u64, tables: bool) -> AtBoot {
+        if tables && self.fits(pages, first) {
+            AtBoot::Restore
+        } else {
+            AtBoot::Hole {
+                first: self.first,
+                bytes: self.bytes(),
+            }
+        }
+    }
+
+    /// Where the pages start in BAR1.
+    pub fn first(&self) -> u64 {
+        self.first
     }
 
     /// Bytes of BAR1 the pages cover.
@@ -478,6 +506,24 @@ mod tests {
         assert_eq!(w.used(), 1);
         w.put_at(64 * MIB, K64);
         assert_eq!(w.used(), 0);
+    }
+
+    #[test]
+    fn a_kept_window_comes_back_only_whole_and_otherwise_leaves_a_hole() {
+        let w = window(4 * MIB, 64 * MIB);
+        let n = ((4 * MIB) >> PAGE_SHIFT) as usize;
+        assert_eq!(w.at_boot(n, 64 * MIB, true), AtBoot::Restore);
+        let hole = AtBoot::Hole {
+            first: 64 * MIB,
+            bytes: 4 * MIB,
+        };
+        // No page tables (their allocation failed, or the new boot has no pages).
+        assert_eq!(w.at_boot(n, 64 * MIB, false), hole);
+        assert_eq!(w.at_boot(0, 64 * MIB, false), hole);
+        // Another window: the hole is where the old pages were, whatever the new window is.
+        assert_eq!(w.at_boot(n, 66 * MIB, true), hole);
+        assert_eq!(w.at_boot(n / 2, 64 * MIB, true), hole);
+        assert_eq!(w.at_boot(2 * n, 0, true), hole);
     }
 
     #[test]
