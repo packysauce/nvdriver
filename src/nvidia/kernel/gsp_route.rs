@@ -7076,12 +7076,9 @@ pub(crate) fn bar1_take(
 
 /// BAR1 `[offset, offset + bytes)` of `gpu`, from `bar1_take`, is not mapped any more. The caller holds the node lock.
 pub(crate) fn bar1_give(gpu: u32, offset: u64, bytes: u64) {
-    if let Some(g) = ga10x::get(gpu) {
-        g.mem.bar1_give(offset, bytes);
-    } else {
-        // GSP-RM is down (suspend): the tracker its next boot takes back counts it.
-        unsafe { crate::ga10x_mem::kept_give(gpu, offset, bytes) };
-    }
+    // To the tracker the range came from, the GPU's kept one: the one a running GSP-RM uses, or the one its next boot
+    // takes back when GSP-RM is down (suspend) or running without pages.
+    unsafe { crate::ga10x_mem::kept_give(gpu, offset, bytes) };
 }
 
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.

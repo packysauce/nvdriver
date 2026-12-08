@@ -125,8 +125,9 @@ const KEPT_GPUS: usize = 8;
 /// ([`bar1_forget`]). A runtime stop (suspend, RTD3, AER recovery) unloads GSP-RM and the page tables, but files, the
 /// channels' kernel mappings and modeset allocations still hold ranges of the window, and the user mappings of those
 /// stay. So the next boot of the GPU takes the tracker back and points every page at what it showed before
-/// ([`Ga10xMem::bar1_identity`]): each range shows the same video memory again, and what is given back while GSP-RM is
-/// down is counted ([`kept_give`]). Read and changed under the RM API node lock.
+/// ([`Ga10xMem::bar1_identity`]): each range shows the same video memory again. Everything given back goes to this
+/// tracker ([`kept_give`]), so it is counted while GSP-RM is down or runs without pages too. Read and changed under the
+/// RM API node lock.
 #[derive(Clone, Copy)]
 struct Kept {
     used: bool,
@@ -149,8 +150,8 @@ unsafe fn kept(gpu_id: u32) -> Option<&'static mut Kept> {
     unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() }.find(|k| k.used && k.gpu == gpu_id)
 }
 
-/// Gives back BAR1 `[offset, offset + bytes)` of `gpu_id`, whose GSP-RM is down, to its kept tracker. The caller holds
-/// the node lock.
+/// Gives back BAR1 `[offset, offset + bytes)` of `gpu_id` to its kept tracker, whether a running GSP-RM uses it or not.
+/// The caller holds the node lock.
 pub(crate) unsafe fn kept_give(gpu_id: u32, offset: u64, bytes: u64) {
     if let Some(k) = unsafe { kept(gpu_id) } {
         // SAFETY: a used entry's tracker lives until `bar1_forget`.
@@ -158,8 +159,7 @@ pub(crate) unsafe fn kept_give(gpu_id: u32, offset: u64, bytes: u64) {
     }
 }
 
-/// The bus address of the BAR1 of `gpu_id`, whose GSP-RM is down, if its pages are kept. The caller holds the node
-/// lock.
+/// The bus address of the BAR1 of `gpu_id` when its pages were kept, if they are. The caller holds the node lock.
 pub(crate) unsafe fn kept_bus(gpu_id: u32) -> Option<u64> {
     unsafe { kept(gpu_id) }.map(|k| k.bus)
 }
