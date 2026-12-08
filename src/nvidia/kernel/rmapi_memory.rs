@@ -400,10 +400,16 @@ impl OsMemory for KernelOs {
             // The dedicated root has no general framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
+        // A GA10x GPU checks the range as it points BAR1 at it (`nv_rs_rmapi_bar1_take`): with a short window, video
+        // memory past the 1:1 part is mappable too. Every other GPU has only the 1:1 part.
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
-            .ok_or(status::INVALID_ADDRESS)?;
+        let bar1_offset = if crate::gsp_route::bar1_phys(gpu).is_some() {
+            offset
+                .checked_add(super::bar1_identity_base(gpu))
+                .ok_or(status::INVALID_ADDRESS)?
+        } else {
+            bar1_window_offset(gpu, offset, length)?
+        };
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
