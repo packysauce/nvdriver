@@ -3288,8 +3288,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             modeset_holds_retire(&mut *node, gpu_id);
             let _ = crate::ga10x::end(gpu_id, true);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
-            // Its BAR1 pages are not kept for a later boot: a GPU added at this address starts with new ones.
-            crate::ga10x_mem::bar1_forget(gpu_id);
+            // Its BAR1 pages go only once its runtime worker is joined (`nv_rs_gpu_pm_suspend_cleanup`): a boot still
+            // running may use them until then.
         }
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]

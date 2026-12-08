@@ -2951,9 +2951,9 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
         let r = crate::ga10x::end(gpu_id, removing);
         crate::gsp_route::forget_gpu(gpu_id, None);
         if removing {
-            // PCI removal forgot the BAR1 pages before the runtime worker was joined, so a boot still running then may
-            // have kept new ones since. Its GSP-RM has ended now: they go, and a GPU added here starts afresh. A runtime
-            // stop keeps them for the next boot.
+            // The runtime worker is joined and GSP-RM has ended, so no boot uses the GPU's BAR1 pages any more: they
+            // go, and a GPU added here starts afresh. Not earlier, in `nv_rs_rmapi_gpu_remove`: a boot still running
+            // then may use them. A runtime stop keeps them for the next boot.
             unsafe { crate::ga10x_mem::bar1_forget(gpu_id) };
         }
         r.err().unwrap_or(0)
