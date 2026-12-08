@@ -2,6 +2,8 @@
 //! Pointer-shaped fields are opaque integers. Codecs never access caller addresses.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod kernel;
+pub use kernel::Bar1Lease;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
     Length { expected: usize, actual: usize },
