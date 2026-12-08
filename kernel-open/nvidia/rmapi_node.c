@@ -503,12 +503,7 @@ struct nv_rs_extent {
     u64 base;
     u64 last;
 };
-struct nv_rs_bar1_lease {
-    u32 gpu;
-    u64 offset;
-    u64 io_phys;
-    u64 bytes;
-};
+#include "nv_rs_kernel_abi.h"
 extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_index,
                                        u32 protection, u32 caching);
 extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
@@ -519,7 +514,17 @@ extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
 extern bool nv_rs_file_map_take(u64 owner, struct nv_rs_file_map_record *out);
 extern void *nv_rs_file_map_remove(u64 owner);
 extern u32 nv_rs_rmapi_bar1_take(u32 gpu_id, u64 phys, u64 bytes, struct nv_rs_bar1_lease *lease);
-extern void nv_rs_rmapi_bar1_give(u32 gpu_id, u64 io_phys, u64 bytes);
+extern void nv_rs_rmapi_bar1_give(struct nv_rs_bar1_lease lease);
+static inline void nv_rs_rmapi_give_bar1_phys(u32 gpu_id, u64 io_phys, u64 bytes)
+{
+    struct nv_rs_bar1_lease lease = {
+        .gpu = gpu_id,
+        .offset = 0,
+        .io_phys = io_phys,
+        .bytes = bytes,
+    };
+    nv_rs_rmapi_bar1_give(lease);
+}
 extern u32 nv_rs_gpu_slot_activate(u32 minor, u32 gpu_id, u64 bar0, u64 bar0_size,
                                    u64 bar1, u64 bar1_size);
 extern u32 nv_rs_gpu_slot_deactivate(u32 minor);
@@ -6866,7 +6871,7 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         }
     }
     if (status && taken)
-        nv_rs_rmapi_bar1_give(gpu_id, taken, length);
+        nv_rs_rmapi_bar1_give(lease);
     fput(target);
     return status;
 }
@@ -6960,7 +6965,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                           aligned_off, aligned_len, raw_off,
                                           &io_phys, &user_addr)) {
-            nv_rs_rmapi_bar1_give(gpu_id, taken, seg_len);
+            nv_rs_rmapi_bar1_give(lease);
             status = NV_RS_STATUS_INVALID_ARGUMENT;
             break;
         }
@@ -6987,7 +6992,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     }
     if (sc) {
         while (i-- > 0)
-            nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
+            nv_rs_rmapi_give_bar1_phys(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
         kvfree(sc);
     }
     fput(target);
@@ -7853,9 +7858,9 @@ static void nv_rs_rmapi_give_bar1(struct nv_rs_rmapi_file *context)
         const struct nv_rs_io_scatter *sc = map.alloc_ptr;
 
         for (i = 0; sc && i < sc->count; i++)
-            nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
+            nv_rs_rmapi_give_bar1_phys(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
         if (!sc)
-            nv_rs_rmapi_bar1_give(gpu_id, map.io_phys, map.io_bytes);
+            nv_rs_rmapi_give_bar1_phys(gpu_id, map.io_phys, map.io_bytes);
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }

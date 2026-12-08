@@ -1542,21 +1542,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     }
 }
 
-/// Ends a lease returned by `nv_rs_rmapi_bar1_take`. `gpu`, `io_phys` and `bytes`
-/// must be the values from that lease; any other address is ignored. The caller holds
-/// the node lock.
+/// Ends a lease returned by `nv_rs_rmapi_bar1_take`. The caller holds the node lock.
 ///
 /// # Safety
-/// `io_phys` and `bytes` must name a live lease returned by
-/// `nv_rs_rmapi_bar1_take`, and the caller must hold the node lock.
+/// `lease` must be a live lease returned by `nv_rs_rmapi_bar1_take` (or a zero
+/// lease for a non-BAR1 mapping), and the caller must hold the node lock.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
-    let lease = nv_rs_abi::Bar1Lease {
-        gpu,
-        offset: 0,
-        io_phys,
-        bytes,
-    };
+pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(lease: nv_rs_abi::Bar1Lease) {
     crate::gsp_route::bar1_give_lease(lease);
 }
 
