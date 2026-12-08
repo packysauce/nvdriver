@@ -233,6 +233,8 @@ pub(crate) struct Ga10xMem {
     bar1_tables: u64,
     /// The 2 MiB after the pages, kept for `zero`: where they are in BAR1. 0: no pages.
     bar1_spare: u64,
+    /// Turing: BAR1 entries are invalidated through the root (`VfTlbInvalidate::TuringBar1`), as when it is installed.
+    bar1_turing: bool,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
@@ -675,6 +677,18 @@ impl Ga10xMem {
         )
     }
 
+    /// After BAR1 entries below the root changed: as `update_bar1_root` invalidates.
+    fn bar1_invalidate(&self) -> Result<(), i32> {
+        if self.bar1_turing {
+            VfTlbInvalidate::TuringBar1(self.info.bar1_pde).issue(
+                || self.invalidate_wait(),
+                |reg, value| self.regs.wr(reg, value),
+            )
+        } else {
+            self.tlb_invalidate(0)
+        }
+    }
+
     fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
         self.wr64(root, entry);
         if !turing {
@@ -841,7 +855,9 @@ impl Ga10xMem {
         // only the lowest `vram` bytes could be mapped. The last 2 MiB are kept for `zero`. Not when the window reaches
         // the page tables at the top of video memory: they are written through it (below).
         let spare = vram.saturating_sub(1 << REGION_SHIFT);
-        let pages = if len < self.info.fb_length && self.int_top > vram {
+        // Not on Turing yet: moving pages there has not run on a Turing card.
+        self.bar1_turing = turing;
+        let pages = if !turing && len < self.info.fb_length && self.int_top > vram {
             spare.min((REGIONS as u64) << REGION_SHIFT)
         } else {
             0
@@ -950,7 +966,7 @@ impl Ga10xMem {
             self.wr64(slot_entry, slot_was[0]);
             self.wr64(slot_entry + 8, slot_was[1]);
             let _ = self.rd32(slot_entry);
-            if self.tlb_invalidate(0).is_ok() {
+            if self.bar1_invalidate().is_ok() {
                 free_check(self);
             }
         } else {
@@ -1167,7 +1183,7 @@ impl Ga10xMem {
             }
         }
         let _ = self.rd32(self.bar1_pd0);
-        self.tlb_invalidate(0)
+        self.bar1_invalidate()
     }
 
     /// Points the `n` 2 MiB pages from BAR1 `va` on at the video memory from the 2 MiB around `phys` on.
@@ -1184,7 +1200,7 @@ impl Ga10xMem {
             self.wr64(self.bar1_pd0 + ((va >> REGION_SHIFT) + i) * 16, pte);
         }
         let _ = self.rd32(self.bar1_pd0);
-        self.tlb_invalidate(0)
+        self.bar1_invalidate()
     }
 
     /// Whether the window past the 1:1 part has 64 KiB pages (`bar1_take` can show memory above it).
