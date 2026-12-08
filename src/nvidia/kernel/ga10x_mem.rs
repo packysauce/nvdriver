@@ -1075,6 +1075,11 @@ impl Ga10xMem {
         self.tlb_invalidate(0)
     }
 
+    /// Whether the window past the 1:1 part has 64 KiB pages (`bar1_take` can show memory above it).
+    pub(crate) fn has_bar1_pages(&self) -> bool {
+        !self.bar1_pages.is_null()
+    }
+
     /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the pages.
     pub fn bar1_give(&mut self, offset: u64, bytes: u64) {
         if let Some(p) = self.pages() {

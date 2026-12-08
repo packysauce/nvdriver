@@ -3694,8 +3694,8 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
 /// share the exact same VRAM heap accounting.
 ///
 /// `flags & 1 != 0` (`BAR1_MAPPABLE`) constrains the allocation to
-/// `[heap_base, min(client_last, bar1_mapped - 1)]`, except on a GA10x GPU, whose BAR1 window takes it wherever it is and
-/// holds that range until [`modeset_vram_free`].
+/// `[heap_base, min(client_last, bar1_mapped - 1)]`, except on a GA10x GPU whose window has pages, which takes it wherever
+/// it is and holds that range until [`modeset_vram_free`].
 /// `flags & 2 != 0` selects generic block-linear `pte_kind` (`0x06` Turing+, `0xfe` pre-Turing).
 ///
 /// # Safety
@@ -3728,11 +3728,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         };
         let bar1_req = (flags & 1) != 0;
         let ga10x = crate::ga10x::get(gpu_id).is_some();
+        // Without pages (Resizable BAR on, or they could not be set up) BAR1 shows only its 1:1 part.
+        let paged = crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.has_bar1_pages());
         let region_last = if bar1_req {
             if bar1_phys_base == 0 || (bar1_mapped == 0 && !ga10x) {
                 return -12; // -ENOMEM
             }
-            if ga10x {
+            if paged {
                 client_last
             } else {
                 client_last.min(bar1_mapped.saturating_sub(1))
