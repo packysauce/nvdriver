@@ -106,12 +106,7 @@ pub(crate) fn take_pre_unmapped_dma(
         let len = PRE_UNMAPPED_DMA_LEN;
         for i in 0..len {
             let (rgpu, rroot, rsid, rva, rsize) = PRE_UNMAPPED_DMA[i];
-            if rgpu == gpu
-                && rroot == root
-                && rsid == space_id
-                && rva == va
-                && rsize == size
-            {
+            if rgpu == gpu && rroot == root && rsid == space_id && rva == va && rsize == size {
                 PRE_UNMAPPED_DMA[i] = PRE_UNMAPPED_DMA[len - 1];
                 PRE_UNMAPPED_DMA_LEN = len - 1;
                 return true;
@@ -1967,7 +1962,8 @@ pub(crate) fn pre(
     }
     // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
     if !g.gmc() {
-        if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len()) {
+        if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len())
+        {
             wr(top, 28, ST_NOT_SUPPORTED);
             return Some(0);
         }
@@ -4023,16 +4019,9 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let Some(unmap) = prepare_ga10x_dma_unmap(
-                node,
-                g,
-                mm.client,
-                mm.h_device,
-                op.h_virt,
-                0,
-                va,
-                op.size,
-            ) else {
+            let Some(unmap) =
+                prepare_ga10x_dma_unmap(node, g, mm.client, mm.h_device, op.h_virt, 0, va, op.size)
+            else {
                 return Ok(true);
             };
             // Live RMAPI DMA mappings must be unmapped via NV04_UNMAP_MEMORY_DMA.
@@ -4274,16 +4263,21 @@ fn pump_all_mem_mappers(
         Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
         None => unsafe { MM_PUMP_CURSOR },
     };
-    let result = pump_mapper_slots(&mut next_slot, MAX_MEM_MAPPERS, remaining, |slot, remaining| {
-        let mm = mem_mappers()[slot];
-        if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
-            return (false, false);
-        }
-        if gpu_filter.is_some_and(|id| id != mm.gpu) {
-            return (false, true);
-        }
-        pump_mem_mapper(node, engine, slot, remaining)
-    });
+    let result = pump_mapper_slots(
+        &mut next_slot,
+        MAX_MEM_MAPPERS,
+        remaining,
+        |slot, remaining| {
+            let mm = mem_mappers()[slot];
+            if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
+                return (false, false);
+            }
+            if gpu_filter.is_some_and(|id| id != mm.gpu) {
+                return (false, true);
+            }
+            pump_mem_mapper(node, engine, slot, remaining)
+        },
+    );
     match gpu_filter {
         Some(id) => {
             if let Some(gpu) = ga10x::get(id) {
@@ -6494,7 +6488,12 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
     unsafe { gpu_events(node, gpu, mask, &mut remaining) }
 }
 
-unsafe fn gpu_events(node: *mut core::ffi::c_void, gpu: u32, mask: u32, remaining: &mut usize) -> u32 {
+unsafe fn gpu_events(
+    node: *mut core::ffi::c_void,
+    gpu: u32,
+    mask: u32,
+    remaining: &mut usize,
+) -> u32 {
     unsafe {
         if node.is_null() {
             return 0;
@@ -6844,10 +6843,7 @@ pub(crate) fn ga10x_unmap_root(
             while done < total_pages {
                 let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
                 let cur_va = va + (done << 12);
-                if g.mem
-                    .unmap4k_range_opt(root, cur_va, chunk, true)
-                    .is_err()
-                {
+                if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
                     let _ = g.mem.fb_flush();
                     let _ = g.mem.tlb_invalidate(root);
                     return Some(nv_rs_core::rmapi::status::NO_MEMORY);
@@ -6934,9 +6930,75 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
+/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1 (`Ga10xMem::bar1_take`), as a
+/// typed lease. `None`: not a GA10x GPU. Give it back with [`bar1_give_lease`].
+pub(crate) fn bar1_take_lease(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+) -> Option<Result<nv_rs_abi::Bar1Lease, nv_rs_abi::NvStatus>> {
+    let g = ga10x::get(gpu)?;
+    let offset = match g.mem.bar1_take(phys, bytes) {
+        Ok(offset) => offset,
+        Err(error) => {
+            let status = match error {
+                crate::ga10x_gsp::ENOSPC => nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES,
+                crate::ga10x_gsp::EINVAL => nv_rs_core::rmapi::status::INVALID_ADDRESS,
+                _ => nv_rs_core::rmapi::status::NOT_READY,
+            };
+            return Some(Err(status));
+        }
+    };
+    let Some(io_phys) = g.mem.bar1_phys.checked_add(offset) else {
+        g.mem.bar1_give(offset, bytes);
+        return Some(Err(nv_rs_core::rmapi::status::INVALID_ADDRESS));
+    };
+    Some(Ok(nv_rs_abi::Bar1Lease {
+        gpu,
+        offset,
+        io_phys,
+        bytes,
+    }))
+}
+
+/// Ends a lease taken by [`bar1_take_lease`]. The lease's `gpu`, `io_phys` and
+/// `bytes` must be the values the take returned.
+pub(crate) fn bar1_give_lease(lease: nv_rs_abi::Bar1Lease) {
+    if let Some(g) = ga10x::get(lease.gpu) {
+        if let Some(offset) = lease.io_phys.checked_sub(g.mem.bar1_phys) {
+            g.mem.bar1_give(offset, lease.bytes);
+        }
+    }
+}
+
+/// Offset-only form of [`bar1_take_lease`] for kernel callers that store the BAR1
+/// offset rather than the typed lease.
+pub(crate) fn bar1_take(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+) -> Option<Result<u64, nv_rs_abi::NvStatus>> {
+    match bar1_take_lease(gpu, phys, bytes)? {
+        Ok(lease) => Some(Ok(lease.offset)),
+        Err(status) => Some(Err(status)),
+    }
+}
+
+/// Offset-only form of [`bar1_give_lease`].
+pub(crate) fn bar1_give(gpu: u32, offset: u64, bytes: u64) {
+    if let Some(g) = ga10x::get(gpu) {
+        g.mem.bar1_give(offset, bytes);
+    }
+}
+
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+}
+
+/// The bus address of a GA10x GPU's BAR1.
+pub(crate) fn bar1_phys(gpu: u32) -> Option<u64> {
+    ga10x::get(gpu).map(|g| g.mem.bar1_phys)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
