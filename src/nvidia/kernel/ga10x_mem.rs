@@ -118,20 +118,24 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
-/// How many GPU addresses can have their 64 KiB pages kept ([`KEPT`]).
-const KEPT_GPUS: usize = 8;
+/// How many GPU addresses can have their 64 KiB pages kept ([`KEPT`]): every GPU the RM API node can hold, twice, since
+/// a removed GPU's entry goes only after its worker is joined, when a GPU added in its place may have booted already.
+const KEPT_GPUS: usize = 2 * nv_rs_core::rmapi::client::MAX_GPUS;
 
 /// The 64 KiB page tracker of a GPU address, from GSP-RM's first boot with pages there until the GPU is removed
 /// ([`bar1_forget`]). A runtime stop (suspend, RTD3, AER recovery) unloads GSP-RM and the page tables, but files, the
 /// channels' kernel mappings and modeset allocations still hold ranges of the window, and the user mappings of those
 /// stay. So the next boot of the GPU takes the tracker back and points every page at what it showed before
 /// ([`Ga10xMem::bar1_identity`]): each range shows the same video memory again. Everything given back goes to this
-/// tracker ([`kept_give`]), so it is counted while GSP-RM is down or runs without pages too. Read and changed under the
-/// RM API node lock.
+/// tracker ([`kept_give`]), so it is counted while GSP-RM is down or runs without pages too. A GPU whose first boot
+/// with a short window could not set up pages (no memory for the tables or the tracker) has an entry without a
+/// tracker: its window stays 1:1 on every boot until it is removed, since what was mapped through the 1:1 part is not
+/// counted and pages must not move under it. Read and changed under the RM API node lock.
 #[derive(Clone, Copy)]
 struct Kept {
     used: bool,
     gpu: u32,
+    /// Null: the window stays 1:1.
     pages: *mut Bar1Pages,
     /// The bus address of the GPU's BAR1.
     bus: u64,
@@ -166,7 +170,9 @@ unsafe fn kept(gpu_id: u32) -> Option<&'static mut Kept> {
 pub(crate) unsafe fn kept_give(gpu_id: u32, offset: u64, bytes: u64) {
     if let Some(k) = unsafe { kept(gpu_id) } {
         // SAFETY: a used entry's tracker lives until `bar1_forget`.
-        unsafe { (*k.pages).put_at(offset, bytes) };
+        if let Some(t) = unsafe { k.pages.as_mut() } {
+            t.put_at(offset, bytes);
+        }
     }
 }
 
@@ -1026,8 +1032,8 @@ impl Ga10xMem {
     /// The window gets `pages` 64 KiB pages from BAR1 `first` on, with the PD0 page `pd0` and the tables at `tables`
     /// (`None`: there are none), before the window is switched to `pd0`. A GPU whose GSP-RM ran before with the same
     /// window gets its kept tracker back, and every page is pointed at what it showed then. If that is not possible, the
-    /// old pages' range is to point at nothing ([`Bar1Window::Hole`]), and the kept tracker stays for a later boot. The
-    /// caller holds the node lock.
+    /// old pages' range is to point at nothing ([`Bar1Window::Hole`]), and the kept tracker stays for a later boot. A
+    /// GPU that ran 1:1 because it had no tracker stays 1:1 ([`KEPT`]). The caller holds the node lock.
     #[inline(never)]
     fn bar1_pages_attach(
         &mut self,
@@ -1040,7 +1046,10 @@ impl Ga10xMem {
         let tracker = match unsafe { kept(gpu_id) } {
             Some(k) => {
                 // SAFETY: a used entry's tracker lives until `bar1_forget`.
-                let t = unsafe { &mut *k.pages };
+                let Some(t) = (unsafe { k.pages.as_mut() }) else {
+                    // An earlier boot ran 1:1: so does this one.
+                    return Ok(Bar1Window::Plain);
+                };
                 // A BAR1 at another bus address cannot happen without the GPU being removed first, which ends the
                 // tracker; should it happen, it is treated like any other window that cannot come back.
                 let tables = tables.filter(|_| k.bus == self.bar1_phys);
@@ -1078,26 +1087,36 @@ impl Ga10xMem {
                 );
                 return Ok(Bar1Window::Pages);
             }
+            None if pages == 0 => return Ok(Bar1Window::Plain),
             None => {
-                let Some(at) = tables else {
-                    return Ok(Bar1Window::Plain);
-                };
                 // SAFETY: as in `kept`.
                 let Some(k) = unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() }.find(|k| !k.used) else {
+                    crate::ga10x_gsp::error(
+                        self.regs.0,
+                        b"BAR1 window: no room to keep its pages, so it is 1:1 (GPU)\0",
+                        u64::from(gpu_id),
+                        0,
+                        0,
+                        0,
+                    );
                     return Ok(Bar1Window::Plain);
                 };
-                let t = crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Bar1Pages>()).cast::<Bar1Pages>();
-                if t.is_null() {
-                    return Ok(Bar1Window::Plain);
-                }
-                // SAFETY: zeroed memory is a valid `Bar1Pages`, and nothing else has it yet.
-                unsafe { (*t).init(pages, first) };
+                let t = match tables {
+                    Some(_) => crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Bar1Pages>()).cast::<Bar1Pages>(),
+                    None => core::ptr::null_mut(),
+                };
+                // Without a tracker the entry keeps the window 1:1 on later boots too.
                 *k = Kept {
                     used: true,
                     gpu: gpu_id,
                     pages: t,
                     bus: self.bar1_phys,
                 };
+                let (Some(at), false) = (tables, t.is_null()) else {
+                    return Ok(Bar1Window::Plain);
+                };
+                // SAFETY: zeroed memory is a valid `Bar1Pages`, and nothing else uses it before the node lock goes.
+                unsafe { (*t).init(pages, first) };
                 self.bar1_tables = at;
                 t
             }
