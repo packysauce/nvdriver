@@ -5327,7 +5327,24 @@ impl SplitMaxRollback {
         }
     }
 
-    fn restore(
+    fn restore_bounced(
+        self,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        pages: memory::OsToken,
+        off: u64,
+    ) -> Result<u64, NvStatus> {
+        let current = os.kernel_read_u64_status(gpu, pages, off)?;
+        if current == self.provisional_max {
+            let st = os.kernel_write(gpu, pages, off, &self.orig_max.to_le_bytes());
+            if st != status::OK {
+                return Err(st);
+            }
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn restore(
         self,
         os: &mut dyn OsMemory,
         gpu: u32,
@@ -5335,16 +5352,17 @@ impl SplitMaxRollback {
         off: u64,
     ) -> Result<(), NvStatus> {
         let observed = if self.bounced {
-            let current = os.kernel_read_u64_status(gpu, pages, off)?;
-            if current == self.provisional_max {
-                let st = os.kernel_write(gpu, pages, off, &self.orig_max.to_le_bytes());
-                if st != status::OK {
-                    return Err(st);
-                }
-            }
-            current
+            self.restore_bounced(os, gpu, pages, off)?
         } else {
-            os.kernel_cmpxchg_u64(gpu, pages, off, self.provisional_max, self.orig_max)?
+            match os.kernel_cmpxchg_u64(gpu, pages, off, self.provisional_max, self.orig_max) {
+                Ok(observed) => observed,
+                // A bounced backing rejects host CAS. The failed CAS wrote nothing, so the
+                // non-atomic read/write path is the safe way to put the old maximum back.
+                Err(st) if st == status::NOT_SUPPORTED => {
+                    self.restore_bounced(os, gpu, pages, off)?
+                }
+                Err(st) => return Err(st),
+            }
         };
         if observed >= self.provisional_max || observed <= self.orig_max {
             Ok(())

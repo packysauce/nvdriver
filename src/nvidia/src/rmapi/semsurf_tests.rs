@@ -2881,14 +2881,25 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             &mut sv_retry,
         )
     };
+    let log_before = fault_os.inner.write_log.len();
     assert_eq!(set_split(&mut node, &mut fault_os), status::BUSY_RETRY.0);
+    // Check the raw maximum before any read that could run the pending-rollback recovery.
+    assert_eq!(
+        fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        10,
+        "the failed SET_VALUE itself must restore the maximum"
+    );
+    assert_eq!(
+        fault_os.inner.write_log[log_before..],
+        [
+            (tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+            (tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        ],
+        "the call must write the provisional maximum and then restore it"
+    );
     assert_eq!(
         node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
         Ok(10)
-    );
-    assert_eq!(
-        fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
-        10
     );
 
     fault_os.fail_status = status::OK;
@@ -2904,15 +2915,16 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         .inner
         .write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
 
-    fault_os.fail_status = status::NOT_SUPPORTED;
-    assert_eq!(set_split(&mut node, &mut fault_os), status::NOT_SUPPORTED.0);
+    fault_os.fail_status = status::BUSY_RETRY;
+    assert_eq!(set_split(&mut node, &mut fault_os), status::BUSY_RETRY.0);
+    assert_eq!(
+        fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        10,
+        "the failed SET_VALUE itself must restore the maximum"
+    );
     assert_eq!(
         node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
         Ok(10)
-    );
-    assert_eq!(
-        fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
-        10
     );
     assert_eq!(fault_os.inner.cas_attempts, cas_before + 3);
 
@@ -4857,8 +4869,8 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
         );
     }
 
-    // 4) Slot 3: if deferred rollback later hits a permanent error (`NOT_SUPPORTED`), it
-    //    promotes `PendingRollback` -> permanent `Poisoned` (`INVALID_STATE`).
+    // 4) Slot 3: a deferred rollback on a bounced max backing completes via `kernel_write`
+    //    instead of poisoning the slot.
     {
         let mut br = BusyRollbackOs {
             inner: &mut os,
@@ -4871,19 +4883,10 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
         );
     }
     os.non_atomic_tokens.push(tok_max);
-    assert_eq!(
-        node.classes.read_semsurf_value(&rec, 3, &mut os),
-        Err(status::INVALID_STATE)
-    );
+    assert_eq!(node.classes.read_semsurf_value(&rec, 3, &mut os), Ok(10));
     os.non_atomic_tokens.clear();
-    assert_eq!(
-        node.classes.peek_semsurf_value(&rec, 3, &os),
-        Err(status::INVALID_STATE)
-    );
-    assert_eq!(
-        node.classes.read_semsurf_value(&rec, 3, &mut os),
-        Err(status::INVALID_STATE)
-    );
+    assert_eq!(node.classes.peek_semsurf_value(&rec, 3, &os), Ok(10));
+    assert_eq!(node.classes.read_semsurf_value(&rec, 3, &mut os), Ok(10));
 }
 
 #[test]
@@ -6582,8 +6585,9 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
         0x1_0000_0077
     );
 
-    // 5) If both payload write AND rollback CAS fail permanently (e.g. `NOT_SUPPORTED`),
-    //    `write_semsurf_value` must poison the slot so subsequent reads fail closed.
+    // 5) A bounced max backing reports `NOT_SUPPORTED` for CAS; the rollback restores the
+    //    maximum through `kernel_write`, so the low-word NO_MEMORY stays retryable and the
+    //    slot is not poisoned.
     let slot3_off = 3 * SEMSURF_STRIDE;
     os.write_u64(tok_sem, slot3_off, 10);
     os.write_u64(tok_max, slot3_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
@@ -6602,7 +6606,7 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
         assert_eq!(
             node.classes
                 .write_semsurf_value(&rec_split, 3, 0x1_0000_0088, &mut to),
-            Err(status::INVALID_STATE)
+            Err(status::NO_MEMORY)
         );
         assert_eq!(to.observed_max_at_fail, Some(0x1_0000_0088));
     }
@@ -6613,17 +6617,14 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
                 tok_max,
                 slot3_off,
             ),
-            Some(super::gpu::SplitSlotFailureKind::Poisoned),
-            "permanent rollback failure in write_semsurf_value must record Poisoned"
+            None,
+            "bounced rollback must not poison the slot"
         );
     });
-    assert_eq!(
-        node.classes.peek_semsurf_value(&rec_split, 3, &os),
-        Err(status::INVALID_STATE)
-    );
+    assert_eq!(node.classes.peek_semsurf_value(&rec_split, 3, &os), Ok(10));
     assert_eq!(
         node.classes.read_semsurf_value(&rec_split, 3, &mut os),
-        Err(status::INVALID_STATE)
+        Ok(10)
     );
 }
 
@@ -10930,4 +10931,23 @@ fn two_blocked_first_page_backings_both_initialize_writable_suffixes() {
     }
     assert_eq!(os.read_u64(a, offset(0)), 17);
     assert_eq!(os.read_u64(b, offset(0)), 17);
+}
+
+#[test]
+fn bounced_max_restore_falls_back_when_cas_is_not_supported() {
+    let mut os = TestOs::default();
+    let tok = os.alloc_pages(0, 1, 0x1000, true, 0, -1).unwrap();
+    let off = SEMSURF_MAX_SUBMITTED_OFF;
+    os.write_u64(tok, off, 20);
+    let mut fault = ThresholdWriteFault {
+        inner: &mut os,
+        fail_token: 0xdead,
+        offsets: WriteOffsets::Exact(0),
+        fail_status: status::BUSY_RETRY,
+    };
+    // `ThresholdWriteFault` does not forward CAS, so the rollback sees NOT_SUPPORTED and must
+    // restore through the non-atomic read/write path instead of poisoning the slot.
+    let rollback = SplitMaxRollback::atomic(10, 20);
+    assert_eq!(rollback.restore(&mut fault, 0, tok, off), Ok(()));
+    assert_eq!(fault.inner.read_u64(tok, off), 10);
 }
