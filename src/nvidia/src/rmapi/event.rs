@@ -182,13 +182,21 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
+    pub(super) fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
         self.os
             .iter()
             .flatten()
             .find(|record| record.client == client && record.fd == fd)
             .copied()
     }
+
+    pub(super) fn record_by_serial(&self, client: u32, serial: u64) -> Option<&OsEvent> {
+        self.os
+            .iter()
+            .flatten()
+            .find(|record| record.client == client && record.serial == serial)
+    }
+
     pub fn os_event_count(&self) -> usize {
         self.os.iter().flatten().count()
     }
