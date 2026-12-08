@@ -7074,10 +7074,13 @@ pub(crate) fn bar1_take(
     }))
 }
 
-/// BAR1 `[offset, offset + bytes)` of `gpu`, from `bar1_take`, is not mapped any more.
+/// BAR1 `[offset, offset + bytes)` of `gpu`, from `bar1_take`, is not mapped any more. The caller holds the node lock.
 pub(crate) fn bar1_give(gpu: u32, offset: u64, bytes: u64) {
     if let Some(g) = ga10x::get(gpu) {
         g.mem.bar1_give(offset, bytes);
+    } else {
+        // GSP-RM is down (suspend): the tracker its next boot takes back counts it.
+        unsafe { crate::ga10x_mem::kept_give(gpu, offset, bytes) };
     }
 }
 
