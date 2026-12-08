@@ -905,9 +905,7 @@ impl Ga10xMem {
         }
         // The check writes video memory, so it goes to a 64 KiB page of the kernel's own: after a GSP-RM restart any
         // other video memory may belong to a client. A window that does not reach the kernel's area shows the page
-        // through its last 2 MiB below the doorbell. With pages only the kernel uses them (`bar1_mapped` stays below
-        // them). Without, they are 1:1 again after the check, and a mapping kept from before a GSP-RM restart that
-        // reaches them shows the page while the check runs.
+        // through its last 2 MiB below the doorbell, which only the kernel uses (`bar1_mapped` stays below them).
         let short = self.int_top > vram;
         let scratch = self.alloc(0x10000, 0x10000);
         let fits = spare & 0x1f_ffff == 0 && spare.checked_add(2 << 20).is_some_and(|e| e <= vram);
@@ -968,21 +966,18 @@ impl Ga10xMem {
             );
             return Err(e);
         }
-        // Whether the last 2 MiB show what they showed before the check again.
-        let slot_back = if slot.is_some() {
-            // The page and its table go back only once the GPU no longer walks them.
+        if slot.is_some() {
+            // The last 2 MiB show what they showed before the check; the page and its table go back only once the
+            // GPU no longer walks them.
             self.wr64(slot_entry, slot_was[0]);
             self.wr64(slot_entry + 8, slot_was[1]);
             let _ = self.rd32(slot_entry);
-            let back = self.bar1_invalidate().is_ok();
-            if back {
+            if self.bar1_invalidate().is_ok() {
                 free_check(self);
             }
-            back
         } else {
             free_check(self);
-            true
-        };
+        }
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
         match window {
             Bar1Window::Pages => {
@@ -998,8 +993,9 @@ impl Ga10xMem {
             }
             // Only what lies below the hole is 1:1.
             Bar1Window::Hole(first, _) => self.bar1_mapped = first.min(spare),
-            // All of it, unless the last 2 MiB may still show the check's page.
-            Bar1Window::Plain if short && !slot_back => self.bar1_mapped = spare,
+            // Not the last 2 MiB, also without pages: the check of a later boot points them at its page, and a
+            // mapping kept across that GSP-RM restart would see it.
+            Bar1Window::Plain if short => self.bar1_mapped = spare,
             Bar1Window::Plain => self.bar1_mapped = vram,
         }
         if self.int_top <= vram {
