@@ -7739,7 +7739,11 @@ fn rusd_send(gpu: u32, req: rusd::PollRequest) -> nv_rs_abi::NvStatus {
 
 /// [`rusd_send`] on a GPU the caller already holds. Without `with_interval` the request carries `pollFrequencyMs`
 /// 0, as 580.178.04's `_gpushareddataSendDataPollRpc` sends every request after the first.
-fn rusd_send_on(g: &mut Ga10xGpu, req: rusd::PollRequest, with_interval: bool) -> nv_rs_abi::NvStatus {
+fn rusd_send_on(
+    g: &mut Ga10xGpu,
+    req: rusd::PollRequest,
+    with_interval: bool,
+) -> nv_rs_abi::NvStatus {
     // a GSP-RM without the buffer (INIT refused, or not linked again yet) gets no poll requests: refused, so the
     // table's confirmed state stays as it was and the next `rusd_link` sends the objects' aggregate
     if !g.rusd_linked {
