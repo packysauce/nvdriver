@@ -314,6 +314,29 @@ impl Bar1Pages {
     }
 }
 
+/// Where the 1:1 part of a BAR1 window without 64 KiB pages ends: BAR1 `[0, end)` shows video memory `[0, end)`, and
+/// mappings get nothing at or above `end` ([`one_to_one`]). `window`: how far the window reaches. A short window (BAR1
+/// shorter than the video memory the kernel uses) keeps its last 2 MiB for the kernel on every boot, the first and each
+/// one after a GSP-RM restart: the window check of a boot points them at a page of the kernel's own. `hole`: where the
+/// BAR1 that points at nothing since a restart starts.
+pub const fn unpaged_end(window: u64, short: bool, hole: Option<u64>) -> u64 {
+    let spare = window.saturating_sub(1 << REGION_SHIFT);
+    match hole {
+        Some(first) if first < spare => first,
+        Some(_) => spare,
+        None if short => spare,
+        None => window,
+    }
+}
+
+/// Where in BAR1 video memory `[phys, phys + bytes)` is if all of it lies in the 1:1 part `[0, end)`.
+pub const fn one_to_one(phys: u64, bytes: u64, end: u64) -> Option<u64> {
+    match phys.checked_add(bytes) {
+        Some(e) if e <= end => Some(phys),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -546,5 +569,31 @@ mod tests {
         // Not 2 MiB aligned: nothing is taken as shown.
         let mut w = window(4 * MIB, K64);
         assert_eq!(w.get(K64, K64), taken(0, 1, true));
+    }
+
+    #[test]
+    fn a_short_window_without_pages_keeps_its_last_2_mib_from_mappings() {
+        // RTX 3060 Ti, Resizable BAR off: a 256 MiB window. The same on the first boot and after a GSP-RM restart that
+        // found the GPU without a tracker: the check slot of each boot is never in the 1:1 part.
+        let end = unpaged_end(256 * MIB, true, None);
+        assert_eq!(end, 254 * MIB);
+        assert_eq!(one_to_one(0, 254 * MIB, end), Some(0));
+        assert_eq!(one_to_one(254 * MIB - K64, K64, end), Some(254 * MIB - K64));
+        // Ending one byte into the slot, crossing it, or in it.
+        assert_eq!(one_to_one(254 * MIB - K64, K64 + 1, end), None);
+        assert_eq!(one_to_one(253 * MIB, 2 * MIB, end), None);
+        assert_eq!(one_to_one(254 * MIB, K64, end), None);
+        assert_eq!(one_to_one(256 * MIB - K64, K64, end), None);
+        assert_eq!(one_to_one(u64::MAX - K64 + 1, K64, end), None);
+        // After a restart that left a hole: below it, and never past the slot.
+        assert_eq!(unpaged_end(256 * MIB, true, Some(100 * MIB)), 100 * MIB);
+        assert_eq!(unpaged_end(256 * MIB, true, Some(255 * MIB)), 254 * MIB);
+        // A window that reaches the kernel's area has its check there: all of it is 1:1.
+        assert_eq!(unpaged_end(8192 * MIB, false, None), 8192 * MIB);
+        assert_eq!(
+            one_to_one(8190 * MIB, 2 * MIB, 8192 * MIB),
+            Some(8190 * MIB)
+        );
+        assert_eq!(unpaged_end(MIB, true, None), 0);
     }
 }

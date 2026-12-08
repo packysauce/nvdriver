@@ -20,7 +20,9 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
-use nv_rs_core::gpu::bar1_pages::{AtBoot, Bar1Pages, Render, PAGE_SHIFT, REGIONS, REGION_SHIFT};
+use nv_rs_core::gpu::bar1_pages::{
+    one_to_one, unpaged_end, AtBoot, Bar1Pages, Render, PAGE_SHIFT, REGIONS, REGION_SHIFT,
+};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
 
@@ -992,11 +994,10 @@ impl Ga10xMem {
                 );
             }
             // Only what lies below the hole is 1:1.
-            Bar1Window::Hole(first, _) => self.bar1_mapped = first.min(spare),
-            // Not the last 2 MiB, also without pages: the check of a later boot points them at its page, and a
-            // mapping kept across that GSP-RM restart would see it.
-            Bar1Window::Plain if short => self.bar1_mapped = spare,
-            Bar1Window::Plain => self.bar1_mapped = vram,
+            Bar1Window::Hole(first, _) => self.bar1_mapped = unpaged_end(vram, short, Some(first)),
+            // Not the last 2 MiB of a short window, also without pages: the check of a later boot points them at its
+            // page, and a mapping kept across that GSP-RM restart would see it.
+            Bar1Window::Plain => self.bar1_mapped = unpaged_end(vram, short, None),
         }
         if self.int_top <= vram {
             let wc_rc = unsafe {
@@ -1136,10 +1137,10 @@ impl Ga10xMem {
     /// `bar1_give` ends the use).
     #[inline(never)]
     pub fn bar1_take(&mut self, phys: u64, bytes: u64) -> Result<(u64, bool), i32> {
-        let end = phys.checked_add(bytes).ok_or(EINVAL)?;
-        if end <= self.bar1_mapped {
-            return Ok((phys, false));
+        if let Some(at) = one_to_one(phys, bytes, self.bar1_mapped) {
+            return Ok((at, false));
         }
+        let end = phys.checked_add(bytes).ok_or(EINVAL)?;
         if end > self.info.fb_length {
             return Err(EINVAL);
         }
