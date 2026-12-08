@@ -547,6 +547,8 @@ struct nv_rs_file_map_record {
 struct nv_rs_io_scatter_seg {
     u64 io_phys;
     u64 io_bytes;
+    /* nv_rs_rmapi_bar1_take took pages for it, which the file gives back when it is released */
+    u64 bar1_pages;
 };
 struct nv_rs_io_scatter {
     u32 count;
@@ -603,6 +605,9 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
+    /* nv_rs_rmapi_bar1_take took pages for its contiguous video mapping, which it gives back when it is released.
+     * Set with that mapping's record, under the alloc lock. */
+    bool bar1_pages;
 };
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -6926,6 +6931,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
+        if (rc == 0)
+            context->bar1_pages = taken != 0;
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = user_addr;
@@ -7034,6 +7041,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         }
         sc->segs[i].io_phys = io_phys;
         sc->segs[i].io_bytes = aligned_len;
+        sc->segs[i].bar1_pages = taken != 0;
         total_aligned += aligned_len;
         if (i == 0)
             first_user_addr = user_addr;
@@ -7055,7 +7063,8 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     }
     if (sc) {
         while (i-- > 0)
-            nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
+            if (sc->segs[i].bar1_pages)
+                nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
         kvfree(sc);
     }
     fput(target);
@@ -7909,7 +7918,8 @@ static int nv_rs_rmapi_gpu_cdev_open(struct inode *inode, struct file *file)
 
 static void nv_rs_rmapi_plat_io_release_file(struct file *file);
 
-/* The file is being released, so nothing is mapped through it any more: its part of BAR1 can show something else. */
+/* The file is being released, so nothing is mapped through it any more: the BAR1 pages its mapping took can show
+ * something else. Other mappings (the 1:1 part, registers, the doorbell) took none. */
 static void nv_rs_rmapi_give_bar1(struct nv_rs_rmapi_file *context)
 {
     u32 gpu_id = nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id;
@@ -7921,8 +7931,9 @@ static void nv_rs_rmapi_give_bar1(struct nv_rs_rmapi_file *context)
         const struct nv_rs_io_scatter *sc = map.alloc_ptr;
 
         for (i = 0; sc && i < sc->count; i++)
-            nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
-        if (!sc)
+            if (sc->segs[i].bar1_pages)
+                nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
+        if (!sc && context->bar1_pages)
             nv_rs_rmapi_bar1_give(gpu_id, map.io_phys, map.io_bytes);
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);

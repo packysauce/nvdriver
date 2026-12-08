@@ -7060,12 +7060,13 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
-/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1 (`Ga10xMem::bar1_take`). `None`: not a GA10x GPU.
+/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1, and whether pages were taken for it, which
+/// `bar1_give` then gives back (`Ga10xMem::bar1_take`). `None`: not a GA10x GPU.
 pub(crate) fn bar1_take(
     gpu: u32,
     phys: u64,
     bytes: u64,
-) -> Option<Result<u64, nv_rs_abi::NvStatus>> {
+) -> Option<Result<(u64, bool), nv_rs_abi::NvStatus>> {
     let g = ga10x::get(gpu)?;
     Some(g.mem.bar1_take(phys, bytes).map_err(|e| match e {
         crate::ga10x_gsp::ENOSPC => nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES,
@@ -7074,7 +7075,8 @@ pub(crate) fn bar1_take(
     }))
 }
 
-/// BAR1 `[offset, offset + bytes)` of `gpu`, from `bar1_take`, is not mapped any more. The caller holds the node lock.
+/// BAR1 `[offset, offset + bytes)` of `gpu`, pages `bar1_take` took, is not mapped any more. The caller holds the node
+/// lock.
 pub(crate) fn bar1_give(gpu: u32, offset: u64, bytes: u64) {
     // To the tracker the range came from, the GPU's kept one: the one a running GSP-RM uses, or the one its next boot
     // takes back when GSP-RM is down (suspend) or running without pages.

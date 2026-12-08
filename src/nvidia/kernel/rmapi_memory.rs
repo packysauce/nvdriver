@@ -693,7 +693,7 @@ impl OsMemory for KernelOs {
     }
     #[cfg(not(nv_rs_edu_guest))]
     fn take_video_window(&mut self, gpu: u32, phys: u64, length: u64) -> Result<u64, NvStatus> {
-        crate::gsp_route::bar1_take(gpu, phys, length).unwrap_or(Ok(phys))
+        crate::gsp_route::bar1_take(gpu, phys, length).map_or(Ok(phys), |r| r.map(|(at, _)| at))
     }
     #[cfg(not(nv_rs_edu_guest))]
     fn give_video_window(&mut self, gpu: u32, window: u64, length: u64) {
@@ -1522,8 +1522,8 @@ pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRe
 }
 
 /// For `nv_rs_rmapi_os_map_video` and its scatter variant: where one extent of video memory, already offset by the GPU's
-/// identity base, is in BAR1 (`out`) and on the bus (`io_phys`, for `nv_rs_rmapi_bar1_give`; 0 when there is nothing to
-/// give back). Returns the RM status. The caller holds the node lock.
+/// identity base, is in BAR1 (`out`) and, when pages were taken for it, on the bus (`io_phys`, for `nv_rs_rmapi_bar1_give`; 0
+/// when there is nothing to give back: the 1:1 part, or not a GA10x GPU). Returns the RM status. The caller holds the node lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     gpu: u32,
@@ -1533,18 +1533,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     io_phys: *mut u64,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
-    let at = crate::gsp_route::bar1_take(gpu, phys, bytes).unwrap_or(Ok(phys));
+    let at = crate::gsp_route::bar1_take(gpu, phys, bytes).unwrap_or(Ok((phys, false)));
     #[cfg(nv_rs_edu_guest)]
-    let at: Result<u64, NvStatus> = {
+    let at: Result<(u64, bool), NvStatus> = {
         let _ = (gpu, bytes);
-        Ok(phys)
+        Ok((phys, false))
     };
     match at {
-        Ok(at) => {
+        Ok((at, pages)) => {
+            // Only pages that were taken are given back: the 1:1 part holds nothing.
             #[cfg(not(nv_rs_edu_guest))]
-            let bus = crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + at);
+            let bus = crate::gsp_route::bar1_phys(gpu).filter(|_| pages).map_or(0, |bar1| bar1 + at);
             #[cfg(nv_rs_edu_guest)]
-            let bus = 0;
+            let bus = {
+                let _ = pages;
+                0
+            };
             unsafe {
                 *out = at;
                 *io_phys = bus;

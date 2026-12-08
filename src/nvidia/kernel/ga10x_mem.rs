@@ -977,21 +977,12 @@ impl Ga10xMem {
         tables: Option<u64>,
     ) -> Result<Bar1Window, i32> {
         let tracker = match unsafe { kept(gpu_id) } {
-            // Its mappings are of a BAR1 at another bus address (the GPU was moved), not of this one.
-            Some(k) if k.bus != self.bar1_phys => {
-                crate::ga10x_gsp::error(
-                    self.regs.0,
-                    b"BAR1 window: the kept pages are for another bus address, so there are none (bus address)\0",
-                    k.bus,
-                    0,
-                    0,
-                    0,
-                );
-                return Ok(Bar1Window::Plain);
-            }
             Some(k) => {
                 // SAFETY: a used entry's tracker lives until `bar1_forget`.
                 let t = unsafe { &mut *k.pages };
+                // A BAR1 at another bus address cannot happen without the GPU being removed first, which ends the
+                // tracker; should it happen, it is treated like any other window that cannot come back.
+                let tables = tables.filter(|_| k.bus == self.bar1_phys);
                 let (AtBoot::Restore, Some(at)) = (t.at_boot(pages, first, tables.is_some()), tables) else {
                     let (first, bytes) = (t.first(), t.bytes());
                     crate::ga10x_gsp::error(
@@ -1064,13 +1055,14 @@ impl Ga10xMem {
         unsafe { self.bar1_pages.as_mut() }
     }
 
-    /// Where in BAR1 the video memory `[phys, phys + bytes)` is: in the 1:1 part, or in pages that show it, which are
-    /// pointed there if need be. `bar1_give` ends the use.
+    /// Where in BAR1 the video memory `[phys, phys + bytes)` is, and whether pages were taken for it: in the 1:1 part
+    /// (`false`, nothing to give back), or in pages that show it, which are pointed there if need be (`true`:
+    /// `bar1_give` ends the use).
     #[inline(never)]
-    pub fn bar1_take(&mut self, phys: u64, bytes: u64) -> Result<u64, i32> {
+    pub fn bar1_take(&mut self, phys: u64, bytes: u64) -> Result<(u64, bool), i32> {
         let end = phys.checked_add(bytes).ok_or(EINVAL)?;
         if end <= self.bar1_mapped {
-            return Ok(phys);
+            return Ok((phys, false));
         }
         if end > self.info.fb_length {
             return Err(EINVAL);
@@ -1087,7 +1079,7 @@ impl Ga10xMem {
                 return Err(e);
             }
         }
-        Ok(offset)
+        Ok((offset, true))
     }
 
     /// Writes what the regions of the `pages` pages from `page` on now show to their PD0 entries and tables.
@@ -1175,8 +1167,9 @@ impl Ga10xMem {
         let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
         // In 16 MiB pieces that start on a multiple of that.
         while let Some(mut len) = fw::bar1_zero_len(at, end, end) {
+            // With whether there are pages to give back.
             let window = match self.bar1_take(at, len) {
-                Ok(window) => Some(window),
+                Ok(taken) => Some(taken),
                 // Not that many pages free in a row: the 2 MiB kept for this. The BAR0 window (`fill`) would take far
                 // longer, with every other client waiting.
                 Err(_) if self.bar1_spare != 0 => {
@@ -1184,13 +1177,15 @@ impl Ga10xMem {
                     len = len.min((1 << REGION_SHIFT) - start);
                     self.bar1_point(self.bar1_spare, at, 1)
                         .ok()
-                        .map(|()| self.bar1_spare + start)
+                        .map(|()| (self.bar1_spare + start, false))
                 }
                 Err(_) => None,
             };
-            let done = window.is_some_and(|window| {
+            let done = window.is_some_and(|(window, pages)| {
                 let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
-                self.bar1_give(window, len);
+                if pages {
+                    self.bar1_give(window, len);
+                }
                 rc == 0
             });
             if !done {

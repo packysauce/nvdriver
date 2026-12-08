@@ -3838,11 +3838,11 @@ pub(crate) unsafe fn modeset_vram_alloc(
         // The 1:1 part (all of a full-size BAR1) shows it already: nothing to hold.
         let held = if ga10x && bar1_req && !in_identity {
             match crate::gsp_route::bar1_take(gpu_id, granted.offset, granted.size) {
-                Some(Ok(at)) if modeset_hold_add(node, gpu_id, handle, at, granted.size) => {
+                Some(Ok((at, true))) if modeset_hold_add(node, gpu_id, handle, at, granted.size) => {
                     Some(at)
                 }
                 taken => {
-                    if let Some(Ok(at)) = taken {
+                    if let Some(Ok((at, true))) = taken {
                         crate::gsp_route::bar1_give(gpu_id, at, granted.size);
                     }
                     let _ = node.classes.memory.remove(MODESET_VRAM_CLIENT, handle);
