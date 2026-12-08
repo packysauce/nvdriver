@@ -93,7 +93,7 @@ macro_rules! forward_memory {
         }
     };
     (@method map_video) => {
-        fn map_video(&mut self, g: u32, o: u64, l: u64, f: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, g: u32, o: u64, l: u64, f: i32) -> Result<(u64, u64), NvStatus> {
             self.inner.map_video(g, o, l, f)
         }
     };
@@ -4071,7 +4071,7 @@ fn sem_surf_round5_seqlock_interleaving_rejects_provisional_rollback() {
         fn flush_gpu_cache(&mut self, g: u32) {
             self.inner.borrow_mut().flush_gpu_cache(g);
         }
-        fn map_video(&mut self, g: u32, o: u64, l: u64, f: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, g: u32, o: u64, l: u64, f: i32) -> Result<(u64, u64), NvStatus> {
             self.inner.borrow_mut().map_video(g, o, l, f)
         }
         fn unmap_video(&mut self, g: u32, a: u64) {
