@@ -1204,21 +1204,32 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn zero(&mut self, phys: u64, bytes: u64) -> Result<(), i32> {
         let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
+        // Once moving the window failed (a flush or an invalidate that timed out), the rest goes through BAR0: trying
+        // again for each piece would wait as long every time, under the node lock.
+        let mut bar1 = true;
         // In 16 MiB pieces that start on a multiple of that.
         while let Some(mut len) = fw::bar1_zero_len(at, end, end) {
             // With whether there are pages to give back.
-            let window = match self.bar1_take(at, len) {
-                Ok(taken) => Some(taken),
+            let window = match bar1.then(|| self.bar1_take(at, len)) {
+                None => None,
+                Some(Ok(taken)) => Some(taken),
                 // Not that many pages free in a row: the 2 MiB kept for this. The BAR0 window (`fill`) would take far
                 // longer, with every other client waiting.
-                Err(_) if self.bar1_spare != 0 => {
+                Some(Err(ENOSPC)) if self.bar1_spare != 0 => {
                     let start = at % (1 << REGION_SHIFT);
                     len = len.min((1 << REGION_SHIFT) - start);
-                    self.bar1_point(self.bar1_spare, at, 1)
-                        .ok()
-                        .map(|()| (self.bar1_spare + start, false))
+                    match self.bar1_point(self.bar1_spare, at, 1) {
+                        Ok(()) => Some((self.bar1_spare + start, false)),
+                        Err(_) => {
+                            bar1 = false;
+                            None
+                        }
+                    }
                 }
-                Err(_) => None,
+                Some(Err(e)) => {
+                    bar1 &= e == ENOSPC || e == EINVAL;
+                    None
+                }
             };
             let done = window.is_some_and(|(window, pages)| {
                 let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
