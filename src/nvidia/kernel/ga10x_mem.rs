@@ -881,24 +881,50 @@ impl Ga10xMem {
                 va += 1 << REGION_SHIFT;
             }
         }
-        // Checked where the window is 1:1 in any case: past the kept or new pages, else in the heap.
-        let check_at = match window {
-            Bar1Window::Pages => Some(spare),
-            Bar1Window::Hole(first, bytes) => first.checked_add(bytes),
-            Bar1Window::Plain => None,
-        }
-        .map_or(self.info.heap_base.checked_add(0x1000), |end| end.checked_add(0x1000));
+        // The check writes video memory, so it goes to a 64 KiB page of the kernel's own: after a GSP-RM restart any
+        // other video memory may belong to a client. A window that does not reach the kernel's area shows the page
+        // through its last 2 MiB below the doorbell, which only the kernel uses (`bar1_mapped` stays below them).
+        let short = self.int_top > vram;
+        let scratch = self.alloc(0x10000, 0x10000);
+        let fits = spare & 0x1f_ffff == 0 && spare.checked_add(2 << 20).is_some_and(|e| e <= vram);
+        let slot = (short && fits).then(|| self.alloc(0x1000, 0x1000)).flatten();
+        let slot_entry = pd0 + (spare >> REGION_SHIFT) * 16;
+        let slot_was = [self.rd64(slot_entry), self.rd64(slot_entry + 8)];
+        let check_at = match (scratch, slot) {
+            (Some(page), Some(table)) => {
+                self.wr64(table, self.pte(page, false, 0, false, false));
+                let [big, small] = if self.v3 {
+                    mmu_v3::make_dual_pde(Some((table, true)), None, false)
+                } else {
+                    [((table >> 8) << 4) | 2, 0]
+                };
+                self.wr64(slot_entry, big);
+                self.wr64(slot_entry + 8, small);
+                Some((spare, page))
+            }
+            (Some(page), None) if !short => Some((page, page)),
+            _ => None,
+        };
+        let free_check = |m: &mut Self| {
+            if let Some(table) = slot {
+                m.free(table, 0x1000);
+            }
+            if let Some(page) = scratch {
+                m.free(page, 0x10000);
+            }
+        };
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         let r = self
             .update_bar1_root(root, entry, turing)
-            .and_then(|()| check_at.ok_or(EINVAL))
-            .and_then(|va| self.bar1_check(va, vram));
+            .and_then(|()| check_at.ok_or(ENOMEM))
+            .and_then(|(va, fb)| self.bar1_check(va, fb, vram));
         if let Err(e) = r {
             let rollback = self.update_bar1_root(root, old, turing);
             self.bar1_pages = core::ptr::null_mut();
             self.bar1_mapped = 0;
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
+                free_check(self);
                 if matches!(window, Bar1Window::Pages) {
                     free_tables(self);
                 }
@@ -918,6 +944,18 @@ impl Ga10xMem {
             );
             return Err(e);
         }
+        if slot.is_some() {
+            // The last 2 MiB show what they showed before the check; the page and its table go back only once the
+            // GPU no longer walks them.
+            self.wr64(slot_entry, slot_was[0]);
+            self.wr64(slot_entry + 8, slot_was[1]);
+            let _ = self.rd32(slot_entry);
+            if self.tlb_invalidate(0).is_ok() {
+                free_check(self);
+            }
+        } else {
+            free_check(self);
+        }
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
         match window {
             Bar1Window::Pages => {
@@ -932,7 +970,8 @@ impl Ga10xMem {
                 );
             }
             // Only what lies below the hole is 1:1.
-            Bar1Window::Hole(first, _) => self.bar1_mapped = first.min(vram),
+            Bar1Window::Hole(first, _) => self.bar1_mapped = first.min(spare),
+            Bar1Window::Plain if short => self.bar1_mapped = spare,
             Bar1Window::Plain => self.bar1_mapped = vram,
         }
         if self.int_top <= vram {
@@ -1196,10 +1235,10 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// A word written through the BAR0 window at video memory `va` reads back through BAR1 at `va`, and the other way
-    /// round: the window is to show `va` 1:1 there.
+    /// A word written through the BAR0 window at video memory `fb` reads back through BAR1 at `va`, and the other way
+    /// round: the window is to show `fb` there. `fb` is the kernel's own, so nothing is put back.
     #[inline(never)]
-    fn bar1_check(&self, va: u64, mapped_len: u64) -> Result<(), i32> {
+    fn bar1_check(&self, va: u64, fb: u64, mapped_len: u64) -> Result<(), i32> {
         if va.checked_add(0x1000).is_none_or(|end| end > mapped_len) {
             return Err(EINVAL);
         }
@@ -1207,9 +1246,7 @@ impl Ga10xMem {
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
         }
-        // After a GSP-RM restart the 8 bytes may belong to a client: they are put back.
-        let kept = [self.rd32(va), self.rd32(va + 4)];
-        self.wr32(va, 0x6a10_2b1a);
+        self.wr32(fb, 0x6a10_2b1a);
         let (mut got, mut flush) = (0u32, 0u32);
         unsafe {
             nv_rs_pci_bar1_read32(pci, 0, &mut got);
@@ -1217,9 +1254,7 @@ impl Ga10xMem {
             nv_rs_pci_bar1_read32(pci, 4, &mut flush);
             nv_rs_pci_bar1_unmap(pci);
         }
-        let back = self.rd32(va + 4);
-        self.wr32(va, kept[0]);
-        self.wr32(va + 4, kept[1]);
+        let back = self.rd32(fb + 4);
         crate::ga10x_gsp::note(
             pci,
             b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
