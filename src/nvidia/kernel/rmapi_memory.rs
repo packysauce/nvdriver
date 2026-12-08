@@ -1443,11 +1443,12 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_io(
     owner: u64,
     io_phys: u64,
     io_bytes: u64,
+    lease: nv_rs_abi::Bar1Lease,
     protection: u32,
     caching: u32,
 ) -> i32 {
     insert_file_map(|slots| {
-        FileMappingLedger::insert_io(slots, owner, io_phys, io_bytes, protection, caching)
+        FileMappingLedger::insert_io(slots, owner, io_phys, io_bytes, lease, protection, caching)
     })
 }
 

@@ -6948,6 +6948,10 @@ pub(crate) fn bar1_take_lease(
 /// Ends a lease taken by [`bar1_take_lease`]. The lease's `gpu`, `io_phys` and
 /// `bytes` must be the values the take returned.
 pub(crate) fn bar1_give_lease(lease: nv_rs_abi::Bar1Lease) {
+    // A zero lease marks a non-BAR1 IO mapping; there is nothing to give back.
+    if lease.bytes == 0 {
+        return;
+    }
     if let Some(g) = ga10x::get(lease.gpu) {
         if let Some(offset) = lease.io_phys.checked_sub(g.mem.bar1_phys) {
             g.mem.bar1_give(offset, lease.bytes);

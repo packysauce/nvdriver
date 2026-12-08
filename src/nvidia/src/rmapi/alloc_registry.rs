@@ -1890,7 +1890,15 @@ mod tests {
         assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0).is_ok());
         // Second publish on same file owner is rejected as already-in-use (Err(true)).
         assert_eq!(
-            FileMappingLedger::insert_io(&mut slots, 0x10, 0xf000, 0x1000, 3, 2),
+            FileMappingLedger::insert_io(
+                &mut slots,
+                0x10,
+                0xf000,
+                0x1000,
+                Default::default(),
+                3,
+                2
+            ),
             Err(true)
         );
         let rec = FileMappingLedger::get(&slots, 0x10).unwrap();
@@ -1899,7 +1907,16 @@ mod tests {
         assert_eq!(rec.page_index, 3);
 
         // IO mapping on a different file owner succeeds.
-        assert!(FileMappingLedger::insert_io(&mut slots, 0x20, 0xe000_0000, 0x2000, 2, 6).is_ok());
+        assert!(FileMappingLedger::insert_io(
+            &mut slots,
+            0x20,
+            0xe000_0000,
+            0x2000,
+            Default::default(),
+            2,
+            6
+        )
+        .is_ok());
         let io = FileMappingLedger::get(&slots, 0x20).unwrap();
         assert!(io.is_io);
         assert_eq!(io.io_phys, 0xe000_0000);
@@ -2407,7 +2424,15 @@ mod tests {
         // FileMappingLedger rejects physical address overflow.
         let mut fm = [None; 2];
         assert_eq!(
-            FileMappingLedger::insert_io(&mut fm, 0x10, u64::MAX - 0x10, 0x100, 1, 6),
+            FileMappingLedger::insert_io(
+                &mut fm,
+                0x10,
+                u64::MAX - 0x10,
+                0x100,
+                Default::default(),
+                1,
+                6
+            ),
             Err(false)
         );
 
@@ -2840,6 +2865,19 @@ pub struct FileMappingRecord {
     pub protection: u32,
     pub caching: u32,
     pub is_io: bool,
+    pub lease: nv_rs_abi::Bar1Lease,
+}
+
+#[cfg(test)]
+mod file_mapping_layout {
+    use super::FileMappingRecord;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn c_layout() {
+        assert_eq!(size_of::<FileMappingRecord>(), 88);
+        assert_eq!(offset_of!(FileMappingRecord, lease), 56);
+    }
 }
 
 /// Pure `#![no_std]` one-shot per-file mapping context ledger replacing
@@ -2874,6 +2912,7 @@ impl FileMappingLedger {
             protection,
             caching,
             is_io: false,
+            lease: nv_rs_abi::Bar1Lease::default(),
         });
         Ok(())
     }
@@ -2886,6 +2925,7 @@ impl FileMappingLedger {
         owner: u64,
         io_phys: u64,
         io_bytes: u64,
+        lease: nv_rs_abi::Bar1Lease,
         protection: u32,
         caching: u32,
     ) -> Result<(), bool> {
@@ -2905,6 +2945,7 @@ impl FileMappingLedger {
             protection,
             caching,
             is_io: true,
+            lease,
         });
         Ok(())
     }
@@ -2937,6 +2978,7 @@ impl FileMappingLedger {
             protection,
             caching,
             is_io: true,
+            lease: nv_rs_abi::Bar1Lease::default(),
         });
         Ok(())
     }
