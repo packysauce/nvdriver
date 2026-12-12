@@ -2637,6 +2637,13 @@ pub(crate) fn pre(
         g.zbc_mutated = true;
     }
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
+    trace(
+        b"control start -> GSP-RM (object, command, size, 0)\0",
+        object,
+        cmd,
+        params.len() as u32,
+        0,
+    );
     let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.

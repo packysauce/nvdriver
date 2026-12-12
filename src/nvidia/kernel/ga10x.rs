@@ -765,6 +765,7 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
+        unsafe { (*self.gsp).note_rm_cmd(cmd) };
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
