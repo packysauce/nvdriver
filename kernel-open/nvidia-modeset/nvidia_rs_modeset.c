@@ -3122,6 +3122,15 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 
 	if (!ring || !ch_ctrl)
 		return false;
+	/* A freshly allocated Window/Core channel reports GET 0xffffffff (or 0)
+	 * until the first kickoff. Allow that first push at PUT 0; the caller's
+	 * nvdisp_pb_kickoff starts the channel. */
+	if (*put == 0U) {
+		u32 get = readl(ch_ctrl + 0x004U);
+
+		if (get == 0xffffffffU || get == 0U)
+			return true;
+	}
 	if (*put + need_bytes + 4U > NVDISP_PB_PUT_LIMIT) {
 		/* Wait until GPU GET has crossed any prior wrap (get <= *put) AND cleared
 		 * [0 .. need_bytes + 16] before writing JUMP_0 or mutating *put. */
