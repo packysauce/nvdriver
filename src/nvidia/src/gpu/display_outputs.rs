@@ -1337,12 +1337,33 @@ mod tests {
         assert_eq!((hybrid.raw, hybrid.speed_khz), (0x0500_0588, 300));
 
         // A ROM that ends inside the CCB entries fails cleanly and leaves the info empty.
+        // The connector table (read before the CCB) stays available: only the CCB table
+        // range is truncated, and the test checks that the parser actually got there.
+        const CONNECTOR_OFFSET: usize = 0x5630;
         for end in [CCB_OFFSET + 2, CCB_OFFSET + 5 + 4 * 8 + 2] {
-            assert!(!read_prom_dcb_board_info_checked_into(
-                &mut info,
-                rd(&rom, end)
-            ));
+            let ccb_read = core::cell::Cell::new(false);
+            let reader = |off: u32| -> Result<u32, ()> {
+                let o = off as usize;
+                if (CCB_OFFSET..CONNECTOR_OFFSET).contains(&o) {
+                    ccb_read.set(true);
+                    if o + 4 > end {
+                        return Err(());
+                    }
+                }
+                if o + 4 <= rom.len() {
+                    Ok(u32::from_le_bytes([
+                        rom[o],
+                        rom[o + 1],
+                        rom[o + 2],
+                        rom[o + 3],
+                    ]))
+                } else {
+                    Err(())
+                }
+            };
+            assert!(!read_prom_dcb_board_info_checked_into(&mut info, reader));
             assert_eq!(info, BoardDisplayInfo::empty());
+            assert!(ccb_read.get(), "CCB read not reached for end {end:#x}");
         }
     }
 
