@@ -51,6 +51,7 @@ Steps:
 
 Exit status: 0 done (whatever the findings), 2 bad arguments or the harness failed.
 """
+
 import argparse
 import hashlib
 import json
@@ -65,29 +66,63 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FILE = 64 << 20
-FLASH = 0x40000          # the GM107 PROM window wraps here
-WINDOW = 0x80000         # GM107 PROM window size
-CATEGORIES = ("agree", "semantic-discrepancy", "parse-failure", "unsupported-format", "no-reference")
+FLASH = 0x40000  # the GM107 PROM window wraps here
+WINDOW = 0x80000  # GM107 PROM window size
+CATEGORIES = (
+    "agree",
+    "semantic-discrepancy",
+    "parse-failure",
+    "unsupported-format",
+    "no-reference",
+)
 CHECKS = ("dcb", "ccb", "bit", "perf", "isbn")
 PARSER_CHECKS = ("dcb", "ccb", "bit", "perf")
 # envytools prints no SOR links for CRT (0) and WFD (8) entries; the parser decodes the
 # reserved bits there, and no consumer reads links for these types. Not compared.
 NO_LINKS = (0, 8)
-CCB_SLOTS = 16           # BoardDisplayInfo::i2c_ports
+CCB_SLOTS = 16  # BoardDisplayInfo::i2c_ports
 # PCI device id ranges by public id lists; an inference, reported as such.
-FAMILIES = ((0x0090, 0x009f, "G70"), (0x0290, 0x029f, "G71"), (0x0400, 0x042f, "G84/G86"),
-            (0x0600, 0x062f, "G92"), (0x0640, 0x065f, "G96"), (0x05e0, 0x05ff, "GT200"),
-            (0x06c0, 0x06df, "GF100"), (0x0dc0, 0x0dff, "GF106/GF108"), (0x0e20, 0x0e3f, "GF104"),
-            (0x1080, 0x109f, "GF110"), (0x1200, 0x121f, "GF114"), (0x1240, 0x125f, "GF116"),
-            (0x0fc0, 0x0fff, "GK107"), (0x11c0, 0x11ff, "GK106"), (0x1180, 0x11bf, "GK104"),
-            (0x1000, 0x103f, "GK110"), (0x1280, 0x12bf, "GK208"), (0x1340, 0x134f, "GM108"),
-            (0x1380, 0x13bf, "GM107"), (0x13c0, 0x13ff, "GM204"), (0x1400, 0x143f, "GM206"),
-            (0x17c0, 0x17ff, "GM200"), (0x1b00, 0x1bff, "GP102/GP104"), (0x1c00, 0x1cff, "GP106/GP107"),
-            (0x1d00, 0x1d7f, "GP108"), (0x15f0, 0x15ff, "GP100"), (0x1db0, 0x1dbf, "GV100"))
+FAMILIES = (
+    (0x0090, 0x009F, "G70"),
+    (0x0290, 0x029F, "G71"),
+    (0x0400, 0x042F, "G84/G86"),
+    (0x0600, 0x062F, "G92"),
+    (0x0640, 0x065F, "G96"),
+    (0x05E0, 0x05FF, "GT200"),
+    (0x06C0, 0x06DF, "GF100"),
+    (0x0DC0, 0x0DFF, "GF106/GF108"),
+    (0x0E20, 0x0E3F, "GF104"),
+    (0x1080, 0x109F, "GF110"),
+    (0x1200, 0x121F, "GF114"),
+    (0x1240, 0x125F, "GF116"),
+    (0x0FC0, 0x0FFF, "GK107"),
+    (0x11C0, 0x11FF, "GK106"),
+    (0x1180, 0x11BF, "GK104"),
+    (0x1000, 0x103F, "GK110"),
+    (0x1280, 0x12BF, "GK208"),
+    (0x1340, 0x134F, "GM108"),
+    (0x1380, 0x13BF, "GM107"),
+    (0x13C0, 0x13FF, "GM204"),
+    (0x1400, 0x143F, "GM206"),
+    (0x17C0, 0x17FF, "GM200"),
+    (0x1B00, 0x1BFF, "GP102/GP104"),
+    (0x1C00, 0x1CFF, "GP106/GP107"),
+    (0x1D00, 0x1D7F, "GP108"),
+    (0x15F0, 0x15FF, "GP100"),
+    (0x1DB0, 0x1DBF, "GV100"),
+)
 # parse_bit_perf_ptrs field -> BIT 'P' dword offset, per data version (rom_bit.rs)
-PERF_FIELDS = {2: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x0c, "thermal": 0x10,
-                   "power_sensors": 0x24, "power_capping": 0x28},
-               1: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x10, "thermal": 0x0c}}
+PERF_FIELDS = {
+    2: {
+        "perf": 0x00,
+        "memory_clock": 0x04,
+        "voltage": 0x0C,
+        "thermal": 0x10,
+        "power_sensors": 0x24,
+        "power_capping": 0x28,
+    },
+    1: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x10, "thermal": 0x0C},
+}
 
 
 def u16(b, o):
@@ -100,6 +135,7 @@ def u32(b, o):
 
 # ---------------------------------------------------------------- inventory
 
+
 def nvidia_image_offset(b):
     """Offset of the first PCI ROM image with vendor 10de, or None."""
     o = 0
@@ -108,7 +144,11 @@ def nvidia_image_offset(b):
         if o < 0:
             return None
         p = u16(b, o + 0x18)
-        if p is not None and b[o + p:o + p + 4] == b"PCIR" and u16(b, o + p + 4) == 0x10de:
+        if (
+            p is not None
+            and b[o + p : o + p + 4] == b"PCIR"
+            and u16(b, o + p + 4) == 0x10DE
+        ):
             return o
         o += 1
 
@@ -141,11 +181,29 @@ def inventory(args):
         if sha in images:
             images[sha]["paths"].append(p)
             continue
-        pcir = base + u16(b, base + 0x18)
+        hr = u16(b, base + 0x18)
+        if hr is None:
+            skipped["truncated PCI ROM header"] += 1
+            continue
+        pcir = base + hr
         device = u16(b, pcir + 6)
-        kind = "image-at-0" if base == 0 else ("raw-ifr" if b[:4] == b"NVGI" else "other-prefix")
-        images[sha] = {"sha256": sha, "size": len(b), "paths": [p], "prefix": base, "file_kind": kind,
-                       "device": f"10de:{device:04x}", "family_inferred": family(device)}
+        if device is None:
+            skipped["truncated PCI device field"] += 1
+            continue
+        kind = (
+            "image-at-0"
+            if base == 0
+            else ("raw-ifr" if b[:4] == b"NVGI" else "other-prefix")
+        )
+        images[sha] = {
+            "sha256": sha,
+            "size": len(b),
+            "paths": [p],
+            "prefix": base,
+            "file_kind": kind,
+            "device": f"10de:{device:04x}",
+            "family_inferred": family(device),
+        }
     return images, skipped
 
 
@@ -156,31 +214,37 @@ def manifest_hash(images):
 
 # ---------------------------------------------------------------- representations
 
+
 def views(rec, b):
     """[(name, image_base_in_view, provenance, bytes)] for one file."""
     pre = rec["prefix"]
     if not pre:
         return [("image", 0, "as stored", b)]
-    out = [("image", 0, "synthetic (prefix removed)", b[pre:]),
-           ("raw-file", pre, f"as stored ({rec['file_kind']})", b)]
+    out = [
+        ("image", 0, "synthetic (prefix removed)", b[pre:]),
+        ("raw-file", pre, f"as stored ({rec['file_kind']})", b),
+    ]
     if len(b) <= FLASH:
         flash = b + b"\xff" * (FLASH - len(b))
         prov = "observed (GM107)" if rec["family_inferred"] == "GM107" else "synthetic"
-        out.append(("prom-rotated", 0, prov, (flash[pre:] + flash[:pre]) * (WINDOW // FLASH)))
+        out.append(
+            ("prom-rotated", 0, prov, (flash[pre:] + flash[:pre]) * (WINDOW // FLASH))
+        )
     return out
 
 
 # ---------------------------------------------------------------- references
 
+
 def spec_ccb(img):
     """(dcb_version, ccb_version, {index: (i2c, aux, raw)}) from the image bytes, or a reason string."""
     dcb = u16(img, 0x36)
-    if not dcb or u32(img, dcb + 6) != 0x4edcbdcb:
+    if not dcb or u32(img, dcb + 6) != 0x4EDCBDCB:
         return "no DCB 4.x header"
     dver, ccb = img[dcb], u16(img, dcb + 4)
     if not ccb or ccb + 4 > len(img):
         return "no CCB"
-    ver, hl, cnt, sz = img[ccb:ccb + 4]
+    ver, hl, cnt, sz = img[ccb : ccb + 4]
     if ver not in (0x40, 0x41):
         return f"CCB version 0x{ver:02x}"
     out = {}
@@ -189,11 +253,15 @@ def spec_ccb(img):
         if raw is None:
             return "CCB beyond the image"
         if ver == 0x41:
-            i2c, aux = raw & 0x1f, (raw >> 5) & 0x1f
-            out[i] = (None if i2c == 0x1f else i2c, None if aux == 0x1f else aux, raw)
+            i2c, aux = raw & 0x1F, (raw >> 5) & 0x1F
+            out[i] = (None if i2c == 0x1F else i2c, None if aux == 0x1F else aux, raw)
         else:
             acc = raw >> 24
-            out[i] = (raw & 0xf if acc == 5 else None, raw & 0xf if acc == 6 else None, raw)
+            out[i] = (
+                raw & 0xF if acc == 5 else None,
+                raw & 0xF if acc == 6 else None,
+                raw,
+            )
     return dver, ver, out
 
 
@@ -213,15 +281,25 @@ def envy_dcb(t):
         mm = re.search(r"heads ((?:\d )+)", rest)
         e["heads"] = sum(1 << int(x) for x in mm.group(1).split()) if mm else 0
         mm = re.search(r"CONN (\d+) \[0x([0-9a-f]+)\] conntag (\d+)", rest)
-        e["conn"], e["ctype"], e["bus"] = (int(mm.group(1)), int(mm.group(2), 16), int(mm.group(3))) if mm else (None,) * 3
+        e["conn"], e["ctype"], e["bus"] = (
+            (int(mm.group(1)), int(mm.group(2), 16), int(mm.group(3)))
+            if mm
+            else (None,) * 3
+        )
         e["loc"] = 0 if " LOCAL" in rest else 1
         mm = re.search(r" OR (\d+)", rest)
         e["or"] = 1 << int(mm.group(1)) if mm else 0
         mm = re.search(r"links ((?:\d ?)+)", rest)
         e["links"] = sum(1 << int(x) for x in mm.group(1).split()) if mm else 0
         ev.append(e)
-    hpd = {int(a): sum(1 << int(x) for x in re.findall(r"HPD_(\d)", c))
-           for a, c in re.findall(r"^CONN (\d+): type 0x[0-9a-f]+ \[[^\]]*\] tag \d+((?: HPD_\d)*)", t, re.MULTILINE)}
+    hpd = {
+        int(a): sum(1 << int(x) for x in re.findall(r"HPD_(\d)", c))
+        for a, c in re.findall(
+            r"^CONN (\d+): type 0x[0-9a-f]+ \[[^\]]*\] tag \d+((?: HPD_\d)*)",
+            t,
+            re.MULTILINE,
+        )
+    }
     return {"version": m.group(1), "entries": ev, "hpd": hpd}
 
 
@@ -229,13 +307,30 @@ def envy_bit(t):
     m = re.search(r"^BIT table at 0x([0-9a-f]+) version", t, re.MULTILINE)
     if not m:
         return None
-    toks = [(ord(i), int(v), int(p, 16), int(n, 16))
-            for i, v, p, n in re.findall(r"^BIT table '(.)' version (\d+) at 0x([0-9a-f]+) length 0x([0-9a-f]+)$", t, re.MULTILINE)]
+    toks = [
+        (ord(i), int(v), int(p, 16), int(n, 16))
+        for i, v, p, n in re.findall(
+            r"^BIT table '(.)' version (\d+) at 0x([0-9a-f]+) length 0x([0-9a-f]+)$",
+            t,
+            re.MULTILINE,
+        )
+    ]
     perf = None
-    mp = re.search(r"^BIT table 'P' at 0x[0-9a-f]+, version (\d+)\n((?:0x[0-9a-f]+: 0x[0-9a-f]+ => .*\n?)*)", t, re.MULTILINE)
+    mp = re.search(
+        r"^BIT table 'P' at 0x[0-9a-f]+, version (\d+)\n((?:0x[0-9a-f]+: 0x[0-9a-f]+ => .*\n?)*)",
+        t,
+        re.MULTILINE,
+    )
     if mp:
-        perf = {"version": int(mp.group(1)),
-                "ptrs": {int(o, 16): int(p, 16) for o, p in re.findall(r"^0x([0-9a-f]+): 0x([0-9a-f]+) =>", mp.group(2), re.MULTILINE)}}
+        perf = {
+            "version": int(mp.group(1)),
+            "ptrs": {
+                int(o, 16): int(p, 16)
+                for o, p in re.findall(
+                    r"^0x([0-9a-f]+): 0x([0-9a-f]+) =>", mp.group(2), re.MULTILINE
+                )
+            },
+        }
     return {"offset": int(m.group(1), 16), "tokens": toks, "perf": perf}
 
 
@@ -243,23 +338,28 @@ def isbn(img):
     """Type of the ISBN record of the 0x70 image (stock locate, see #1454), or why there is none."""
     off = 0
     for _ in range(16):
-        if u16(img, off) not in (0xaa55, 0x4e56, 0xbb77):
+        if u16(img, off) not in (0xAA55, 0x4E56, 0xBB77):
             return "no 0x70 image"
         hr = u16(img, off + 0x18)
         h = off + (hr or 0)
-        if hr is None or img[h:h + 4] not in (b"PCIR", b"NPDS", b"RGIS") or h + 0x18 > len(img):
+        if (
+            hr is None
+            or img[h : h + 4] not in (b"PCIR", b"NPDS", b"RGIS")
+            or h + 0x18 > len(img)
+        ):
             return "no 0x70 image"
         blocks, last, code = u16(img, h + 0x10), img[h + 0x15] >> 7, img[h + 0x14]
-        pl = u16(img, h + 0xa)
-        npde = h + ((pl + 0xf) & ~0xf)
-        if img[npde:npde + 4] == b"NPDE":
+        pl = u16(img, h + 0xA)
+        npde = h + ((pl + 0xF) & ~0xF)
+        if img[npde : npde + 4] == b"NPDE" and npde + 0x0C <= len(img):
             blocks = u16(img, npde + 8)
-            if u16(img, npde + 4) >= 0x101 and img[npde + 6] >= 0x0b:
-                last = img[npde + 0xa] >> 7
+            ver = u16(img, npde + 4)
+            if ver is not None and ver >= 0x101 and img[npde + 6] >= 0x0B:
+                last = img[npde + 0xA] >> 7
         if code == 0x70:
             for r in (h + pl, off + (u16(img, off + 0x16) or 0)):
-                if img[r:r + 4] == b"ISBN":
-                    return "ISBN " + img[r + 10:r + 12].decode("latin-1")
+                if img[r : r + 4] == b"ISBN":
+                    return "ISBN " + img[r + 10 : r + 12].decode("latin-1")
             return "0x70 image without ISBN"
         if last or not blocks:
             return "no 0x70 image"
@@ -268,6 +368,7 @@ def isbn(img):
 
 
 # ---------------------------------------------------------------- comparison
+
 
 def cmp_dcb(p, envy):
     if envy is None:
@@ -287,7 +388,7 @@ def cmp_dcb(p, envy):
         for k in ("type", "i2c", "heads", "conn", "ctype", "bus", "loc", "links"):
             if e[k] != o[k] and not (k == "links" and e["type"] in NO_LINKS):
                 iss.append(f"out{i} {k}: envytools {e[k]}, parser {o[k]}")
-        if e["type"] != 8 and e["or"] != o["or"]:      # envytools prints OR 0 for WFD
+        if e["type"] != 8 and e["or"] != o["or"]:  # envytools prints OR 0 for WFD
             iss.append(f"out{i} or: envytools {e['or']}, parser {o['or']}")
         h = envy["hpd"].get(e["conn"])
         if h is not None and h != o["chp"]:
@@ -312,7 +413,9 @@ def cmp_ccb(p, spec):
         pi = None if c is None or c["pmgr"] < 0 else c["pmgr"]
         pa = None if c is None or c["aux"] < 0 else c["aux"]
         if (pi, pa) != (i2c, aux):
-            iss.append(f"ccb{i} raw {raw:#010x}: spec i2c={i2c} aux={aux}, parser i2c={pi} aux={pa}")
+            iss.append(
+                f"ccb{i} raw {raw:#010x}: spec i2c={i2c} aux={aux}, parser i2c={pi} aux={pa}"
+            )
     return ("semantic-discrepancy" if iss else "agree"), iss
 
 
@@ -324,12 +427,20 @@ def cmp_bit(p, envy, base):
         return "parse-failure", [f"locate_validated returned {b.get('offset')}"]
     iss = []
     if b["offset"] != base + envy["offset"]:
-        iss.append(f"BIT offset: envytools {envy['offset']:#x} (+{base:#x} in this view), parser {b['offset']:#x}")
+        iss.append(
+            f"BIT offset: envytools {envy['offset']:#x} "
+            f"(expected {base + envy['offset']:#x} in this view), parser {b['offset']:#x}"
+        )
     got = [tuple(t) for t in b["tokens"]]
     want = [(i, v, sz, ptr) for i, v, ptr, sz in envy["tokens"]]
     if got != want:
-        first = next((k for k, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
-        iss.append(f"tokens differ: {len(want)} from envytools, {len(got)} from parser, first difference at {first}")
+        first = next(
+            (k for k, (x, y) in enumerate(zip(want, got)) if x != y),
+            min(len(want), len(got)),
+        )
+        iss.append(
+            f"tokens differ: {len(want)} from envytools, {len(got)} from parser, first difference at {first}"
+        )
     return ("semantic-discrepancy" if iss else "agree"), iss
 
 
@@ -343,38 +454,96 @@ def cmp_perf(p, envy):
     if not got or "err" in got:
         return "parse-failure", [f"parse_bit_perf_ptrs: {got}"]
     want = envy["perf"]["ptrs"]
-    iss = [f"{k} (P+{o:#04x}): envytools {want.get(o, 0):#x}, parser {got[k]:#x}"
-           for k, o in fields.items() if want.get(o, 0) != got[k]]
+    iss = [
+        f"{k} (P+{o:#04x}): envytools {want.get(o, 0):#x}, parser {got[k]:#x}"
+        for k, o in fields.items()
+        if want.get(o, 0) != got[k]
+    ]
     return ("semantic-discrepancy" if iss else "agree"), iss
 
 
 # ---------------------------------------------------------------- harness
 
+
 def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed):
     """cargo test of the two ignored tests in src/nvidia/tests/vbios_corpus.rs; its output goes to stderr."""
-    env = dict(os.environ, NV_RS_VBIOS_CORPUS_LIST=str(listfile), NV_RS_VBIOS_CORPUS_OUT=str(outfile))
-    cmd = ["cargo", "test", "-q", "-p", "nv-rs-core", "--test", "vbios_corpus", "--", "--ignored", "--test-threads=1"]
+    env = dict(
+        os.environ,
+        NV_RS_VBIOS_CORPUS_LIST=str(listfile),
+        NV_RS_VBIOS_CORPUS_OUT=str(outfile),
+    )
+    cmd = [
+        "cargo",
+        "test",
+        "-q",
+        "-p",
+        "nv-rs-core",
+        "--test",
+        "vbios_corpus",
+        "--",
+        "--ignored",
+        "--test-threads=1",
+    ]
     if fuzz:
-        env.update(NV_RS_VBIOS_CORPUS_FUZZ_OUT=str(fuzzout), NV_RS_VBIOS_CORPUS_SEED=str(seed),
-                   NV_RS_VBIOS_CORPUS_MUTATIONS=str(fuzz))
-        subprocess.run(cmd + ["--exact", "vbios_corpus_mutations"], cwd=tree, check=True, stdout=sys.stderr,
-                       env=dict(env, NV_RS_VBIOS_CORPUS_LIST=str(fuzzlist)))
-    subprocess.run(cmd + ["--exact", "vbios_corpus"], cwd=tree, check=True, stdout=sys.stderr, env=env)
+        env.update(
+            NV_RS_VBIOS_CORPUS_FUZZ_OUT=str(fuzzout),
+            NV_RS_VBIOS_CORPUS_SEED=str(seed),
+            NV_RS_VBIOS_CORPUS_MUTATIONS=str(fuzz),
+        )
+        subprocess.run(
+            cmd + ["--exact", "vbios_corpus_mutations"],
+            cwd=tree,
+            check=True,
+            stdout=sys.stderr,
+            env=dict(env, NV_RS_VBIOS_CORPUS_LIST=str(fuzzlist)),
+        )
+    subprocess.run(
+        cmd + ["--exact", "vbios_corpus"],
+        cwd=tree,
+        check=True,
+        stdout=sys.stderr,
+        env=env,
+    )
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("inputs", nargs="+", help="VBIOS files or directories (searched recursively)")
-    ap.add_argument("--envytools-dir", help="envytools nvbios text per image, <sha256[:16]>.txt")
-    ap.add_argument("--checks", default=",".join(CHECKS), help=f"comma list of {','.join(CHECKS)}")
-    ap.add_argument("--tree", default=str(ROOT), help="source tree whose parsers are run (default: this one)")
-    ap.add_argument("--parser-jsonl", help="use this harness output instead of running cargo")
-    ap.add_argument("--no-parser", action="store_true", help="run no parser (only inventory and isbn)")
-    ap.add_argument("--fuzz", type=int, default=3000, help="mutations per image and region; 0 = none")
+    ap.add_argument(
+        "inputs", nargs="+", help="VBIOS files or directories (searched recursively)"
+    )
+    ap.add_argument(
+        "--envytools-dir", help="envytools nvbios text per image, <sha256[:16]>.txt"
+    )
+    ap.add_argument(
+        "--checks", default=",".join(CHECKS), help=f"comma list of {','.join(CHECKS)}"
+    )
+    ap.add_argument(
+        "--tree",
+        default=str(ROOT),
+        help="source tree whose parsers are run (default: this one)",
+    )
+    ap.add_argument(
+        "--parser-jsonl", help="use this harness output instead of running cargo"
+    )
+    ap.add_argument(
+        "--no-parser",
+        action="store_true",
+        help="run no parser (only inventory and isbn)",
+    )
+    ap.add_argument(
+        "--fuzz",
+        type=int,
+        default=3000,
+        help="mutations per image and region; 0 = none",
+    )
     ap.add_argument("--seed", type=lambda s: int(s, 0), default=0x1426)
     ap.add_argument("--json", help="write the full report here")
-    ap.add_argument("--no-paths", action="store_true", help="leave file paths out of the report")
+    ap.add_argument(
+        "--no-paths", action="store_true", help="leave file paths out of the report"
+    )
     a = ap.parse_args(argv)
+    if a.seed == 0:
+        ap.error("--seed must be non-zero (xorshift64 state 0 stays 0)")
     checks = [c for c in a.checks.split(",") if c]
     if set(checks) - set(CHECKS):
         ap.error(f"unknown check: {','.join(sorted(set(checks) - set(CHECKS)))}")
@@ -395,14 +564,22 @@ def main(argv=None):
             rec["views"] = []
             for name, base, prov, data in views(rec, b):
                 key = f"{sha[:16]}.{name}"
-                rec["views"].append({"view": name, "image_base": base, "provenance": prov, "bytes": len(data), "key": key})
+                rec["views"].append(
+                    {
+                        "view": name,
+                        "image_base": base,
+                        "provenance": prov,
+                        "bytes": len(data),
+                        "key": key,
+                    }
+                )
                 if want_parser and not a.parser_jsonl:
                     vp = Path(tmp) / key
                     vp.write_bytes(data)
                     vlist.append(f"{key} {vp}\n")
                     if name == "image":
                         flist.append(f"{key} {vp}\n")
-            img = b[rec["prefix"]:]
+            img = b[rec["prefix"] :]
             rec["_img"] = img
         if want_parser:
             if a.parser_jsonl:
@@ -411,16 +588,29 @@ def main(argv=None):
                 (Path(tmp) / "list").write_text("".join(vlist))
                 (Path(tmp) / "fuzzlist").write_text("".join(flist))
                 try:
-                    run_harness(a.tree, Path(tmp) / "list", Path(tmp) / "out.jsonl", Path(tmp) / "fuzzlist",
-                                Path(tmp) / "fuzz.json", a.fuzz, a.seed)
+                    run_harness(
+                        a.tree,
+                        Path(tmp) / "list",
+                        Path(tmp) / "out.jsonl",
+                        Path(tmp) / "fuzzlist",
+                        Path(tmp) / "fuzz.json",
+                        a.fuzz,
+                        a.seed,
+                    )
                 except (OSError, subprocess.CalledProcessError) as e:
                     print(f"harness failed: {e}", file=sys.stderr)
                     return 2
                 src = (Path(tmp) / "out.jsonl").read_text()
                 if a.fuzz:
                     fz = json.loads((Path(tmp) / "fuzz.json").read_text())
-                    fuzz = {"seed": f"{a.seed:#x}", "per_image_and_region": a.fuzz, "images": len(flist),
-                            "runs_dcb": fz["runs"][0], "runs_bit": fz["runs"][1], "panics": fz["panics"]}
+                    fuzz = {
+                        "seed": f"{a.seed:#x}",
+                        "per_image_and_region": a.fuzz,
+                        "images": len(flist),
+                        "runs_dcb": fz["runs"][0],
+                        "runs_bit": fz["runs"][1],
+                        "panics": fz["panics"],
+                    }
             for line in src.splitlines():
                 if line.strip():
                     r = json.loads(line)
@@ -437,7 +627,10 @@ def main(argv=None):
         ed, eb = (envy_dcb(t), envy_bit(t)) if t is not None else (None, None)
         spec = spec_ccb(img) if "ccb" in checks else None
         if isinstance(spec, tuple):
-            rec["dcb_version"], rec["ccb_version"] = f"{spec[0] >> 4}.{spec[0] & 0xf}", f"{spec[1]:#x}"
+            rec["dcb_version"], rec["ccb_version"] = (
+                f"{spec[0] >> 4}.{spec[0] & 0xF}",
+                f"{spec[1]:#x}",
+            )
         rec["results"] = {}
         if "isbn" in checks:
             obs = isbn(img)
@@ -455,7 +648,10 @@ def main(argv=None):
                 elif c == "ccb":
                     cat, iss = cmp_ccb(p, spec)
                 elif c == "bit":
-                    cat, iss = cmp_bit(p, eb, v["image_base"])
+                    # envytools runs on the whole file, so its offset is file-relative;
+                    # the parser offsets are relative to the view.  The view starts at
+                    # file offset prefix - image_base.
+                    cat, iss = cmp_bit(p, eb, v["image_base"] - rec["prefix"])
                 else:
                     cat, iss = cmp_perf(p, eb)
                 v.setdefault("results", {})[c] = {"category": cat, "issues": iss}
@@ -471,26 +667,43 @@ def main(argv=None):
     # ---- report
     kinds = Counter(images[s]["file_kind"] for s in order)
     fams = Counter(images[s]["family_inferred"] for s in order)
-    report = {"tool": "vbios_corpus_check", "format": 1, "checks": checks,
-              "corpus": {"images": len(order), "manifest_sha256": manifest_hash(images),
-                         "file_kinds": dict(sorted(kinds.items())), "families_inferred": dict(sorted(fams.items())),
-                         "skipped_files": dict(sorted(skipped.items()))},
-              "summary": summary, "fuzz": fuzz, "images": [images[s] for s in order]}
+    report = {
+        "tool": "vbios_corpus_check",
+        "format": 1,
+        "checks": checks,
+        "corpus": {
+            "images": len(order),
+            "manifest_sha256": manifest_hash(images),
+            "file_kinds": dict(sorted(kinds.items())),
+            "families_inferred": dict(sorted(fams.items())),
+            "skipped_files": dict(sorted(skipped.items())),
+        },
+        "summary": summary,
+        "fuzz": fuzz,
+        "images": [images[s] for s in order],
+    }
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+
     def counts(pairs):
         return ", ".join(f"{k} {n}" for k, n in pairs if n)
 
-    print(f"corpus: {len(order)} images, manifest {report['corpus']['manifest_sha256'][:16]}")
-    print(f"  files: {counts(sorted(kinds.items()))}; families (from device id): {counts(fams.most_common())}")
+    print(
+        f"corpus: {len(order)} images, manifest {report['corpus']['manifest_sha256'][:16]}"
+    )
+    print(
+        f"  files: {counts(sorted(kinds.items()))}; families (from device id): {counts(fams.most_common())}"
+    )
     if skipped:
         print(f"  skipped: {counts(sorted(skipped.items()))}")
     for c in checks:
         for view, row in sorted(summary[c].items()):
             print(f"{c:<5} {view:<43} {row if c == 'isbn' else counts(row.items())}")
     if fuzz:
-        print(f"fuzz: seed {fuzz['seed']}, {fuzz['runs_dcb']}+{fuzz['runs_bit']} mutated inputs (DCB, BIT) "
-              f"over {fuzz['images']} images, {len(fuzz['panics'])} panics")
+        print(
+            f"fuzz: seed {fuzz['seed']}, {fuzz['runs_dcb']}+{fuzz['runs_bit']} mutated inputs (DCB, BIT) "
+            f"over {fuzz['images']} images, {len(fuzz['panics'])} panics"
+        )
     return 0
 
 
