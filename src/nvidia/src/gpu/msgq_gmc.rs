@@ -685,6 +685,19 @@ pub fn receive_status_whole(
     mem: &mut impl QueueMem,
     staging: &mut [u8],
 ) -> Result<Received, QueueError> {
+    let mut stale = 0u32;
+    receive_status_whole_counting(q, regs, mem, staging, &mut stale)
+}
+
+/// [`receive_status_whole`] that also counts the stale records retired during this call (`stale` is incremented for
+/// each retired record, including when the call later returns `Empty`, `Incomplete` or an error).
+pub fn receive_status_whole_counting(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+    staging: &mut [u8],
+    stale: &mut u32,
+) -> Result<Received, QueueError> {
     let mut seen_ignores = 16u32;
     loop {
         match peek_status(q, regs, mem)? {
@@ -694,6 +707,7 @@ pub fn receive_status_whole(
                 if q.rx_mark_consumed(regs, n) < 0 {
                     return Err(QueueError::Generic);
                 }
+                *stale = stale.saturating_add(1);
                 if seen_ignores == 0 {
                     return Err(QueueError::InvalidData);
                 }

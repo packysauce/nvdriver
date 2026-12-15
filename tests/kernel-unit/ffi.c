@@ -98,6 +98,14 @@ void nv_rs_uvm_vid_area_ending(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
+void nv_rs_gsp_gmc_trace_tx(void *, const uint8_t *, u32, uint8_t) {}
+void nv_rs_gsp_gmc_trace_rx(void *, const uint8_t *, u32, uint8_t) {}
+void nv_rs_gsp_gmc_trace_tx_fail(void *, const uint8_t *, u32, uint8_t, int, u32,
+                                 uint8_t, uint8_t) {}
+void nv_rs_gsp_gmc_trace_rx_poll(void *, uint8_t, u32, u32) {}
+void nv_rs_gsp_gmc_trace_doorbell(void *, u32, u32, uint8_t, uint8_t) {}
+void nv_rs_gsp_gmc_trace_event(void *, u32, u32, uint8_t, uint8_t) {}
+void nv_rs_gsp_gmc_trace_init(void *, uint8_t, u32, u32, u32) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
 static u32 take_line(const uint8_t *line, u32 *line_len, uint8_t *out, u32 len)
