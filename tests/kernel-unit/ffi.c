@@ -106,6 +106,7 @@ void nv_rs_gsp_gmc_trace_rx_poll(void *, uint8_t, u32, u32) {}
 void nv_rs_gsp_gmc_trace_doorbell(void *, u32, u32, uint8_t, uint8_t) {}
 void nv_rs_gsp_gmc_trace_event(void *, u32, u32, uint8_t, uint8_t) {}
 void nv_rs_gsp_gmc_trace_init(void *, uint8_t, u32, u32, u32) {}
+void nv_rs_gsp_mmio_trace(void *, u32, u32, uint8_t, uint8_t) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
 static u32 take_line(const uint8_t *line, u32 *line_len, uint8_t *out, u32 len)

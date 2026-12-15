@@ -14,6 +14,7 @@ executes the disabled-key branch.
 | `nvidia_rs:nv_gsp_gmc_doorbell` | A GMC queue register write: command queue head publish (`kind=0`) or status queue tail consume/reset (`kind=1`), including a refused BAR0 write (`ok=0`). |
 | `nvidia_rs:nv_gsp_gmc_event` | A status record was classified as awaited, an RM RPC event, a GMCAPI event, an oversized GMCAPI event, or an ignored NVDM type. |
 | `nvidia_rs:nv_gsp_gmc_init` | GMC boot milestones: status queue linked, `GSP_INIT` sent, `GSP_INIT` answered. |
+| `nvidia_rs:nv_gsp_mmio` | A BAR0 32-bit register read or write (`nv_rs_pci_read32[_irq]`, `nv_rs_pci_write32[_irq]`, and the suspend-revoked write path). |
 
 These cover failed sends that never published a command, empty/incomplete
 polls, stale records retired without being returned, queue doorbell writes,
@@ -169,6 +170,23 @@ The doorbell event fires at the register write, so a successful publish emits
 | 0 | `QUEUE_LINKED` | Status queue `msgqRxLink` succeeded; `a=msgCount`, `b=elapsed ms`. |
 | 1 | `REQUEST_SENT` | `GMCAPI GSP_INIT` request published; `a=bytes`, `b=sequence`. |
 | 2 | `ANSWERED` | Matching `GSP_INIT` response received; `status=NV_STATUS`, `a=static info bytes`, `b=elapsed ms`. |
+
+### `nv_gsp_mmio`
+
+| Offset | Field | Meaning |
+|---:|---|---|
+| 8 | `u32 gpu_id` | GPU id. |
+| 12 | `u32 offset` | BAR0 register offset. |
+| 16 | `u32 value` | Value read or written. |
+| 20 | `u8 write` | `0` read, `1` write. |
+| 21 | `u8 ok` | `1` if the access completed, `0` if the accessor returned an error. |
+| 22 | `u16 reserved` | Zero. |
+
+The event fires on successful accesses and on failed BAR0 accessor calls (with
+`ok=0` and `value=0` for reads); invalid arguments (`NULL` pointer or
+unaligned offset) are rejected before the tracepoint. It is intentionally
+behind the tracepoint static key, so disabled tracing adds only the disabled
+key branch to the BAR0 accessors.
 
 ## Example
 

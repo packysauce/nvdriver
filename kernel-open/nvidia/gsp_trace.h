@@ -201,6 +201,33 @@ TRACE_EVENT(nv_gsp_gmc_init,
 		__entry->b)
 );
 
+/* Field offsets (x86_64): gpu_id=8, offset=12, value=16, write=20, ok=21,
+ * reserved=22.
+ */
+TRACE_EVENT(nv_gsp_mmio,
+	TP_PROTO(struct nv_rs_pci *pci, u32 offset, u32 value, u8 write, u8 ok),
+	TP_ARGS(pci, offset, value, write, ok),
+	TP_STRUCT__entry(
+		__field(u32, gpu_id)
+		__field(u32, offset)
+		__field(u32, value)
+		__field(u8, write)
+		__field(u8, ok)
+		__field(u16, reserved)
+	),
+	TP_fast_assign(
+		__entry->gpu_id = nv_rs_pci_gpu_id(pci);
+		__entry->offset = offset;
+		__entry->value = value;
+		__entry->write = write;
+		__entry->ok = ok;
+		__entry->reserved = 0;
+	),
+	TP_printk("gpu_id=0x%x write=%u offset=0x%x value=0x%x ok=%u",
+		__entry->gpu_id, __entry->write, __entry->offset, __entry->value,
+		__entry->ok)
+);
+
 #endif /* _NV_GSP_TRACE_H */
 
 #undef TRACE_INCLUDE_PATH

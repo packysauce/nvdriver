@@ -29,6 +29,7 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#include "gsp_trace_api.h"
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -1380,13 +1381,21 @@ unlock:
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
     int error = 0;
+    u32 traced = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->length < 4 || offset > p->length - 4) error = -ERANGE;
-    else if (write) writel(*value, p->bar0 + offset);
-    else *value = readl(p->bar0 + offset);
+    else if (write) {
+        traced = *value;
+        writel(*value, p->bar0 + offset);
+    } else {
+        traced = readl(p->bar0 + offset);
+        *value = traced;
+    }
     mutex_unlock(&p->access);
+    if (!p || (offset & 3)) return error;
+    nv_rs_gsp_mmio_trace(p, (u32)offset, traced, write, error == 0);
     return error;
 }
 /* Direct bring-up only: map the first `bytes` of the BAR2 aperture (PCI
@@ -1785,6 +1794,7 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
     else
         writel(value, p->bar0 + offset);
     mutex_unlock(&p->access);
+    nv_rs_gsp_mmio_trace(p, (u32)offset, value, 1, error == 0);
     return error;
 }
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
@@ -1975,11 +1985,18 @@ int nv_rs_pci_flush32(struct nv_rs_pci *p, u64 offset, u32 *value)
  * RMWs still require chip-specific locking by the HAL. */
 static int nv_rs_pci_irq_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
+    u32 traced;
     if (!p || !value || (offset & 3)) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
     if (p->length < 4 || offset > p->length - 4) return -ERANGE;
-    if (write) writel(*value, p->bar0 + offset);
-    else *value = readl(p->bar0 + offset);
+    if (write) {
+        traced = *value;
+        writel(*value, p->bar0 + offset);
+    } else {
+        traced = readl(p->bar0 + offset);
+        *value = traced;
+    }
+    nv_rs_gsp_mmio_trace(p, (u32)offset, traced, write, 1);
     return 0;
 }
 int nv_rs_pci_read32_irq(struct nv_rs_pci *p, u64 offset, u32 *value)

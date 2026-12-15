@@ -11,6 +11,7 @@
 
 #define CREATE_TRACE_POINTS
 #include "gsp_trace.h"
+#include "gsp_trace_api.h"
 
 void nv_rs_gsp_gmc_trace_tx(struct nv_rs_pci *pci, const u8 *payload,
 			    u32 len, u8 nvdm_type);
@@ -71,4 +72,10 @@ void nv_rs_gsp_gmc_trace_init(struct nv_rs_pci *pci, u8 stage, u32 status,
 			      u32 a, u32 b)
 {
 	trace_nv_gsp_gmc_init(pci, stage, status, a, b);
+}
+
+void nv_rs_gsp_mmio_trace(struct nv_rs_pci *pci, u32 offset, u32 value,
+			  u8 write, u8 ok)
+{
+	trace_nv_gsp_mmio(pci, offset, value, write, ok);
 }
