@@ -1033,8 +1033,9 @@ impl AllocMemoryHeader {
         idx::put_u64(out, 0x20, self.length);
         idx::put_u32(out, 0x28, self.page_count);
         let pte_desc = if v30 {
-            // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c, numaNode +0x30.
-            idx::put_u32(out, 0x2c, 1);
+            // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c (live 620 capture: 0x1000),
+            // numaNode +0x30 (live capture: 0xffffffff = NV_NUMA_NODE_NONE).
+            idx::put_u32(out, 0x2c, 0x1000);
             idx::put_u32(out, 0x30, u32::MAX);
             0x38
         } else {
@@ -2143,4 +2144,32 @@ mod tests {
         idx::put_u32(&mut short_body, 0x14, 16);
         assert_eq!(RmAllocHeader::decode(&short_body), Err(Error::BadLength));
     }
+    #[test]
+    fn alloc_memory_v30_layout_matches_live_620_capture() {
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let pages = [0x0000_0000_1234_5000u64];
+        let hdr = AllocMemoryHeader {
+            client: 0xc1e0_000a,
+            device: 0xcaf0_0000,
+            memory: 0xcaf0_0002,
+            class: 0x81,
+            flags: 0x4c00_0000,
+            pte_adjust: 0,
+            format: 6,
+            length: 0x1000,
+            page_count: 1,
+        };
+        let mut buf = [0u8; 0x48];
+        let n = hdr.encode(&pages, &mut buf).unwrap();
+        assert_eq!(n, 0x48);
+        assert_eq!(idx::u32(&buf, 0x2c), 0x1000);
+        assert_eq!(idx::u32(&buf, 0x30), u32::MAX);
+        assert_eq!(u16::from_le_bytes([buf[0x3a], buf[0x3b]]), 1);
+        assert_eq!(idx::u64(&buf, 0x40), 0x12345);
+        let (dec, num_ptes) = AllocMemoryHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(dec, hdr);
+        assert_eq!(num_ptes, 1);
+        crate::profile::set_thread_override(None);
+    }
+
 }
