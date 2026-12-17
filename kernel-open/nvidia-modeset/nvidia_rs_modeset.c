@@ -7041,7 +7041,9 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
+	/* Stock NVKMS rejects CRC queries on inactive heads with ENODEV (the
+	 * notifier has no valid snapshot until a head is committed). */
+	if (!dev->disp_bar0 || !dev->hw_channels_ready || !hs->hw_active ||
 	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
 		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);
