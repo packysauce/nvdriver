@@ -35,7 +35,7 @@ help:
 	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
 	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
-	@echo "make unload: unbind nvidia_rs GPUs and unload it cleanly (restores stock nvidia by default)"
+	@echo "make unload: unbind nvidia_rs GPUs and unload it cleanly (leaves GPU unbound; use --restore-stock to load stock)"
 	@echo "make uvm-bridge|modeset-bridge TARGET_STOCK_ABI=580|620: conform to that stock release (default: the installed one)"
 	@echo "make test: run the Rust workspace tests on the host"
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"

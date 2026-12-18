@@ -6,7 +6,11 @@
 # GPU is unbound from its PCI driver and the DMA lease retires.  This method
 # performs the whole sequence: unmount the dev-node aliases, unbind PCI and
 # platform devices from nvidia_rs, unload display/companion modules and
-# nvidia_rs, then (by default) let stock nvidia take the unbound devices back.
+# nvidia_rs, then leaves the GPU unbound (pass --restore-stock to let stock nvidia
+# take the unbound devices back; note that loading stock nvidia base and then
+# removing it before a later nvdriver load currently leaves the next GSP-RM
+# display session timing out with 0x65, so development reload loops should keep
+# the default unbound behavior).
 #
 #   sudo tools/unload_nvdriver.sh [--bdf DDDD:BB:DD.F] [--restore-stock|--no-restore-stock]
 #
@@ -24,12 +28,12 @@ fi
 usage() {
     echo "Usage: $0 [--bdf DOMAIN:BUS:DEV.FN] [--restore-stock|--no-restore-stock]"
     echo "  unbind nvidia_rs devices and unload nvidia_rs without a power cycle."
-    echo "  --restore-stock     load stock nvidia afterwards (default)"
-    echo "  --no-restore-stock  leave the GPU unbound"
+    echo "  --restore-stock     load stock nvidia afterwards (optional; next nvdriver load may wedge)"
+    echo "  --no-restore-stock  leave the GPU unbound (default)"
 }
 
 BDF=
-RESTORE_STOCK=1
+RESTORE_STOCK=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bdf)
