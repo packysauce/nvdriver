@@ -432,6 +432,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
 #define NV0073_CMD_DFP_GET_INFO               0x00731140U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
+#define NV0073_CMD_SPECIFIC_DISPLAY_CHANGE    0x007302a4U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM 0x00730275U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
@@ -4258,11 +4259,31 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 	return fallback;
 }
 
+/* Issues NV0073_CTRL_CMD_SPECIFIC_DISPLAY_CHANGE (0x007302a4, 16 bytes,
+ * subDeviceInstance/newDevices/properties/enable), the bracket stock NVKMS wraps
+ * around every modeset (nvRmBeginEndModeset) so RM sees the new display config. */
+static void kms_display_change_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool start)
+{
+	u8 params[16];
+	u32 new_devices = dpy_id, enable = start ? 1U : 0U, st;
+
+	if (!dev || !dev->h_client || dpy_id == 0)
+		return;
+	memset(params, 0, sizeof(params));
+	memcpy(params + 4, &new_devices, sizeof(new_devices));
+	memcpy(params + 12, &enable, sizeof(enable));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_DISPLAY_CHANGE, params, sizeof(params));
+	pr_debug("nvidia_rs_modeset: DISPLAY_CHANGE dpy=0x%x start=%d st=0x%x\n",
+		 dpy_id, start, st);
+}
+
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE (0x00730273, 12 bytes, REA
  * nvDpyUpdateHdmiPreModesetEvo) before Core modeset kickoff on HDMI connectors. */
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool enable)
 {
 	u8 params[12];
+	u32 st;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return;
@@ -4270,8 +4291,11 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	/* +0x00 u8 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u8 enable */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	params[8] = enable ? 1U : 0U;
-	(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	if (st != 0)
+		pr_debug("nvidia_rs_modeset: SET_HDMI_ENABLE dpy=0x%x en=%d st=0x%x\n",
+			 dpy_id, enable, st);
 }
 
 /* Locate the GPU's sibling function-1 HDA audio PCI device (if present) so
@@ -5706,22 +5730,21 @@ try_uncomp_sst:
 	return (st == 0) && flush_ok;
 }
 
-/* Issues NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
- * nvRmSetDpmsEvo) to turn monitor power on/off cleanly on modeset/DPMS transitions. */
+/* NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
+ * nvRmSetDpmsEvo) is intentionally not issued here.
+ *
+ * On GA102 / 620 GSP-RM, sending ON for external HDMI (dpy 0x100) returns
+ * NV_ERR_INVALID_ARGUMENT (0x1f), while OFF returns success and actually cuts
+ * the sink's video; the next modeset's ON then fails, leaving the TV at
+ * "no signal" until stock display is reloaded.  External connectors blank and
+ * unblank via the head/SOR methods instead.  Internal-panel DPMS still needs a
+ * proper DPLib-side implementation. */
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)
 {
-	u8 params[20];
-	u32 pwr = on ? 1U : 0U;
-	u32 st;
-
-	if (!dev || !dev->h_client || dpy_id == 0)
-		return -ENODEV;
-	memset(params, 0, sizeof(params));
-	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
-	memcpy(params + 8, &pwr, sizeof(pwr));
-	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			    NV0073_CMD_SPECIFIC_SET_MONITOR_POWER, params, sizeof(params));
-	return st == 0 ? 0 : -EIO;
+	(void)dev;
+	(void)dpy_id;
+	(void)on;
+	return 0;
 }
 
 static u32 nvdisp_cursor_size_code(u32 w)
@@ -6628,7 +6651,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (sor >= max_sors)
 			sor = fallback_sor;
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
-						      commit->connector_type, tmds_hz);
+					      commit->connector_type, tmds_hz);
+		pr_debug("nvidia_rs_modeset: core modeset dpy=0x%x type=%u sor=%u proto=%u tmds_hz=%llu\n",
+			 commit->dpy_id, commit->connector_type, sor, sor_proto,
+			 (unsigned long long)tmds_hz);
+		kms_display_change_gsp(dev, commit->dpy_id, true);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 			kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
 			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
@@ -6758,22 +6785,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NVDISP_HEAD_SET_VP_OUT_ADJUST, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_VP_SIZE_OUT, vp);
-		if (hs->crc_notifier_ready && hs->crc_notifier_ctxdma != 0) {
-			/* Arm NVC37D/NVC77D_HEAD_SET_CONTEXT_DMA_CRC + HEAD_SET_CRC_CONTROL:
-			 * DP_A/DP_B use PRIMARY_CRC_SF (0x30), while TMDS/HDMI_FRL use
-			 * PRIMARY_CRC_SOR(sor) (0x50 + sor) (EvoStartHeadCRC32CaptureC3).
-			 * CONTROLLING_CHANNEL bits [4:0] = head's Window channel index. */
-			u32 crc_src = (sor_proto == NVDISP_SOR_PROTO_DP_A ||
-				       sor_proto == NVDISP_SOR_PROTO_DP_B) ?
-				      0x30U : (0x50U + (sor & 0x7U));
-
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC,
-					hs->crc_notifier_ctxdma);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CRC_CONTROL,
-					(crc_src << 12) | (win & 0x1fU));
-		}
+		/* Head CRC32 capture is intentionally not armed here.  On GA102 with
+		 * the 620 GSP-RM, arming HEAD_SET_CONTEXT_DMA_CRC + HEAD_SET_CRC_CONTROL
+		 * against the 4 KiB notifier starts a 32-byte-per-frame linear DMA write
+		 * that walks past the notifier into adjacent IOVAs and raises WRITE
+		 * IO_PAGE_FAULTs (and can overwrite adjacent buffers) until the head is
+		 * detached.  GET_CRTC_CRC32 already reports -EAGAIN (the notifier is
+		 * not wired to a valid ring yet), so leave CRC disabled until that
+		 * notifier/ring setup is implemented correctly. */
 
 		kms_hw_push_dsc_core(dev, hbase, &hs->pending_dsc_plan);
 		kms_hw_push_cursor_core(dev, hbase, commit);
@@ -6782,6 +6801,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 
+		kms_display_change_gsp(dev, commit->dpy_id, false);
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
