@@ -209,7 +209,7 @@ const ESTABLISHED_DMT: [(u16, NvkmsModeTiming); 12] = {
 };
 
 /// Validates a 128-byte EDID base block header and checksum.
-pub fn edid_base_block_valid(edid: &[u8]) -> bool {
+pub const fn edid_base_block_valid(edid: &[u8]) -> bool {
     if edid.len() < 128 {
         return false;
     }
@@ -1403,75 +1403,189 @@ impl EdidTimings<'_> {
 /// HDMI Forum vendor-specific EDID block (HF-VSDB) OUI in wire order.
 const HDMI_FORUM_OUI: [u8; 3] = [0xd8, 0x5d, 0xc4];
 
-/// HDMI Forum sink capabilities parsed from the HF-VSDB in a CEA-861 extension.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HdmiForumCaps {
-    /// True when a version-1 HDMI Forum VSDB was found.
-    pub valid: bool,
-    /// Sink supports Status and Control Data Channel (SCDC) / scrambling.
-    pub scdc_present: bool,
-    /// Sink supports scrambling below 340 MHz (`LTE_340Mcsc_Scramble`).
-    pub lte_340mcsc_scramble: bool,
-    /// Maximum TMDS character rate in MHz (raw field * 5). Zero means <=340 MHz.
-    pub max_tmds_char_rate_mhz: u16,
-    /// Maximum FRL rate code (0..=6: none, 3L3G, 3L6G, 4L6G, 4L8G, 4L10G, 4L12G).
-    pub max_frl_rate: u8,
-    /// Sink supports VESA DSC 1.2a over HDMI (optional HF-VSDB field).
+/// HDMI 2.1 Fixed Rate Link rate codes from the HF-VSDB `Max_FRL_Rate` nibble.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HdmiFrlRate {
+    /// FRL disabled; only TMDS is available.
+    Disabled = 0,
+    /// 3 lanes at 3 Gbps.
+    Lanes3x3G = 1,
+    /// 3 lanes at 6 Gbps.
+    Lanes3x6G = 2,
+    /// 4 lanes at 6 Gbps.
+    Lanes4x6G = 3,
+    /// 4 lanes at 8 Gbps.
+    Lanes4x8G = 4,
+    /// 4 lanes at 10 Gbps.
+    Lanes4x10G = 5,
+    /// 4 lanes at 12 Gbps.
+    Lanes4x12G = 6,
+}
+
+impl HdmiFrlRate {
+    /// Decodes the raw HF-VSDB nibble; reserved values (`7..=15`) are invalid.
+    pub const fn from_vsdb_nibble(nibble: u8) -> Option<Self> {
+        match nibble {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::Lanes3x3G),
+            2 => Some(Self::Lanes3x6G),
+            3 => Some(Self::Lanes4x6G),
+            4 => Some(Self::Lanes4x8G),
+            5 => Some(Self::Lanes4x10G),
+            6 => Some(Self::Lanes4x12G),
+            _ => None,
+        }
+    }
+
+    /// Wire/control code matching `NV0073_CTRL_HDMI_FRL_DATA_SET_FRL_RATE`.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// True when FRL is available (any rate above `Disabled`).
+    pub const fn is_frl(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    /// True when this sink rate is at least `required`.
+    pub const fn at_least(self, required: Self) -> bool {
+        self as u8 >= required as u8
+    }
+}
+
+/// A positive TMDS character rate in MHz advertised by the HF-VSDB.
+///
+/// The wire field is in 5 MHz units; zero is not a rate but the spec's
+/// "TMDS <= 340 MHz" case, so it is represented as `None` by
+/// [`HdmiTmdsRateMhz::from_vsdb_units`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HdmiTmdsRateMhz(u16);
+
+impl HdmiTmdsRateMhz {
+    /// Decodes the HF-VSDB byte (5 MHz units). Zero means <=340 MHz, not a
+    /// concrete rate, so it yields `None`.
+    pub const fn from_vsdb_units(units: u8) -> Option<Self> {
+        if units == 0 {
+            None
+        } else {
+            Some(Self(units as u16 * 5))
+        }
+    }
+
+    /// Rate in MHz.
+    pub const fn mhz(self) -> u16 {
+        self.0
+    }
+}
+
+/// HDMI DSC capabilities carried in the optional HF-VSDB DSC section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdmiDscCaps {
+    /// Allows the sink's DSC section to be packed as HDMI sink caps.
     pub dsc_1p2: bool,
-    /// Maximum FRL rate for DSC transport (optional HF-VSDB field).
-    pub dsc_max_frl_rate: u8,
+    /// Maximum FRL rate for compressed transport.
+    pub max_frl: HdmiFrlRate,
+}
+
+/// HDMI Forum sink capabilities parsed from the HF-VSDB in a CEA-861 extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdmiForumCaps {
+    /// Sink supports SCDC / TMDS scrambling.
+    pub scdc_present: bool,
+    /// Sink supports scrambling at rates <= 340 MHz.
+    pub lte_340mcsc_scramble: bool,
+    /// Positive max TMDS character rate, or `None` for the <=340 MHz case.
+    pub max_tmds_char_rate: Option<HdmiTmdsRateMhz>,
+    /// Maximum FRL rate advertised by the sink.
+    pub max_frl_rate: HdmiFrlRate,
+    /// Optional DSC section; `None` when not present in the block.
+    pub dsc: Option<HdmiDscCaps>,
+}
+
+impl HdmiForumCaps {
+    /// TMDS character-rate ceiling in MHz: 340 when the HF-VSDB says none.
+    pub const fn tmds_limit_mhz(self) -> u16 {
+        match self.max_tmds_char_rate {
+            Some(rate) => rate.mhz(),
+            None => 340,
+        }
+    }
+
+    /// True when the sink advertises the >340 MHz TMDS capability bit.
+    pub const fn supports_gt_340mhz(self) -> bool {
+        self.max_tmds_char_rate.is_some()
+    }
 }
 
 /// Parses the HDMI Forum HF-VSDB inside a CTA-861 extension block.
 ///
 /// Without this information GSP-RM assumes HDMI 1.4 and never enables TMDS
-/// scrambling, so modes above 340 MHz come up blank on the sink.
-pub fn parse_hdmi_forum_caps(edid: &[u8]) -> HdmiForumCaps {
-    let mut caps = HdmiForumCaps::default();
+/// scrambling, so modes above 340 MHz come up blank on the sink. This is a
+/// `const fn` over the raw EDID bytes and returns `None` when no valid HF-VSDB
+/// is present.
+pub const fn parse_hdmi_forum_caps(edid: &[u8]) -> Option<HdmiForumCaps> {
     if !edid_base_block_valid(edid) || edid.len() < 256 {
-        return caps;
+        return None;
     }
-    let (blocks, _) = edid.as_chunks::<128>();
-    let ext_count = usize::from(edid[126]).min(blocks.len() - 1);
-    for bi in 1..=ext_count {
-        let block = &blocks[bi];
-        if block[0] != 0x02 {
-            continue;
-        }
-        let dtd_offset = usize::from(block[2]);
-        let end = if (4..=127).contains(&dtd_offset) {
-            dtd_offset
-        } else {
-            127
-        };
-        let mut pos = 4usize;
-        while pos < end {
-            let header = block[pos];
-            let len = usize::from(header & 0x1f);
-            if len == 0 || pos + 1 + len > end {
-                break;
-            }
-            let payload = &block[pos + 1..pos + 1 + len];
-            if header >> 5 == 3 && payload.len() >= 7 && payload[..3] == HDMI_FORUM_OUI {
-                if payload[3] >= 1 {
-                    caps.valid = true;
-                    caps.max_tmds_char_rate_mhz = u16::from(payload[4]) * 5;
-                    caps.scdc_present = payload[5] & 0x80 != 0;
-                    caps.lte_340mcsc_scramble = payload[5] & 0x08 != 0;
-                    let frl = payload[6] >> 4;
-                    caps.max_frl_rate = if frl <= 6 { frl } else { 0 };
-                    if payload.len() >= 12 {
-                        caps.dsc_1p2 = payload[10] & 0x80 != 0;
-                        let dfrl = payload[11] >> 4;
-                        caps.dsc_max_frl_rate = if dfrl <= 6 { dfrl } else { 0 };
+    let ext_count = edid[126] as usize;
+    let max_block = (edid.len() / 128) - 1;
+    let mut bi = 1usize;
+    while bi <= ext_count && bi <= max_block {
+        let base = bi * 128;
+        if edid[base] == 0x02 {
+            let dtd_offset = edid[base + 2] as usize;
+            let end = if dtd_offset >= 4 && dtd_offset <= 127 {
+                dtd_offset
+            } else {
+                127
+            };
+            let mut pos = 4usize;
+            while pos < end {
+                let header = edid[base + pos];
+                let len = (header & 0x1f) as usize;
+                if len == 0 || pos + 1 + len > end {
+                    break;
+                }
+                if header >> 5 == 3 && len >= 7 {
+                    let p = base + pos + 1;
+                    if edid[p] == HDMI_FORUM_OUI[0]
+                        && edid[p + 1] == HDMI_FORUM_OUI[1]
+                        && edid[p + 2] == HDMI_FORUM_OUI[2]
+                        && edid[p + 3] >= 1
+                    {
+                        let max_frl_rate = match HdmiFrlRate::from_vsdb_nibble(edid[p + 6] >> 4) {
+                            Some(rate) => rate,
+                            // Reserved nibbles are malformed; do not claim FRL.
+                            None => HdmiFrlRate::Disabled,
+                        };
+                        let dsc = if len >= 12 {
+                            let dsc_frl = match HdmiFrlRate::from_vsdb_nibble(edid[p + 11] >> 4) {
+                                Some(rate) => rate,
+                                None => HdmiFrlRate::Disabled,
+                            };
+                            Some(HdmiDscCaps {
+                                dsc_1p2: edid[p + 10] & 0x80 != 0,
+                                max_frl: dsc_frl,
+                            })
+                        } else {
+                            None
+                        };
+                        return Some(HdmiForumCaps {
+                            scdc_present: edid[p + 5] & 0x80 != 0,
+                            lte_340mcsc_scramble: edid[p + 5] & 0x08 != 0,
+                            max_tmds_char_rate: HdmiTmdsRateMhz::from_vsdb_units(edid[p + 4]),
+                            max_frl_rate,
+                            dsc,
+                        });
                     }
                 }
-                return caps;
+                pos += 1 + len;
             }
-            pos += 1 + len;
         }
+        bi += 1;
     }
-    caps
+    None
 }
 
 /// Extracts monitor name string (EDID descriptor tag `0xfc`) into `out_name`.
@@ -3132,23 +3246,27 @@ mod tests {
             0x5b, // max FRL 5 (4 lanes @ 10 Gbps), UHD VIC, deep color 4:2:0
             0x02, 0x28, 0x78,
         ]);
-        let caps = parse_hdmi_forum_caps(&edid);
-        assert!(caps.valid);
+        let caps = parse_hdmi_forum_caps(&edid).expect("HF-VSDB must parse");
         assert!(caps.scdc_present);
         assert!(!caps.lte_340mcsc_scramble);
-        assert_eq!(caps.max_tmds_char_rate_mhz, 600);
-        assert_eq!(caps.max_frl_rate, 5);
-        assert!(!caps.dsc_1p2);
-        assert_eq!(caps.dsc_max_frl_rate, 0);
+        assert!(caps.supports_gt_340mhz());
+        assert_eq!(caps.tmds_limit_mhz(), 600);
+        assert_eq!(
+            caps.max_tmds_char_rate,
+            Some(HdmiTmdsRateMhz::from_vsdb_units(0x78).unwrap())
+        );
+        assert_eq!(caps.max_frl_rate, HdmiFrlRate::Lanes4x10G);
+        assert_eq!(caps.max_frl_rate.code(), 5);
+        assert_eq!(caps.dsc, None);
     }
 
     #[test]
     fn hdmi_forum_caps_rejects_missing_or_truncated_hf_vsdb() {
-        assert!(!parse_hdmi_forum_caps(&edid_with_hdmi_forum_payload(&[])).valid);
-        assert!(!parse_hdmi_forum_caps(&edid_with_hdmi_forum_payload(&[
+        assert!(parse_hdmi_forum_caps(&edid_with_hdmi_forum_payload(&[])).is_none());
+        assert!(parse_hdmi_forum_caps(&edid_with_hdmi_forum_payload(&[
             0xd8, 0x5d, 0xc4, 0x01, 0x78
         ]))
-        .valid);
+        .is_none());
         let mut edid = edid_with_hdmi_forum_payload(&[
             0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x5b,
         ]);
@@ -3156,6 +3274,31 @@ mod tests {
         edid[128 + 127] = 0u8.wrapping_sub(
             edid[128..255].iter().copied().fold(0u8, u8::wrapping_add),
         );
-        assert!(!parse_hdmi_forum_caps(&edid).valid);
+        assert!(parse_hdmi_forum_caps(&edid).is_none());
+    }
+
+    #[test]
+    fn hdmi_forum_caps_zero_tmds_byte_is_at_most_340_and_reserved_frl_is_disabled() {
+        let edid = edid_with_hdmi_forum_payload(&[
+            0xd8, 0x5d, 0xc4, 0x01, 0x00, 0x80, 0x7b,
+        ]);
+        let caps = parse_hdmi_forum_caps(&edid).expect("HF-VSDB must parse");
+        assert_eq!(caps.max_tmds_char_rate, None);
+        assert!(!caps.supports_gt_340mhz());
+        assert_eq!(caps.tmds_limit_mhz(), 340);
+        assert_eq!(caps.max_frl_rate, HdmiFrlRate::Disabled);
+        assert!(!caps.max_frl_rate.is_frl());
+    }
+
+    #[test]
+    fn hdmi_frl_rate_ordering_and_nibble_decode_are_total_for_valid_codes() {
+        assert_eq!(HdmiFrlRate::from_vsdb_nibble(7), None);
+        assert_eq!(HdmiFrlRate::from_vsdb_nibble(15), None);
+        let rate = HdmiFrlRate::from_vsdb_nibble(5).unwrap();
+        assert_eq!(rate, HdmiFrlRate::Lanes4x10G);
+        assert!(rate.is_frl());
+        assert!(rate.at_least(HdmiFrlRate::Lanes3x6G));
+        assert!(!rate.at_least(HdmiFrlRate::Lanes4x12G));
+        assert_eq!(HdmiFrlRate::Disabled.code(), 0);
     }
 }

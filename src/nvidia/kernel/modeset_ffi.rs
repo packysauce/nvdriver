@@ -2887,14 +2887,21 @@ pub unsafe extern "C" fn nv_rs_nvkms_hdmi_sink_caps(
         unsafe { core::slice::from_raw_parts(edid, n) }
     };
     let caps = nv_rs_core::nvkms::modes::parse_hdmi_forum_caps(slice);
+    let Some(caps) = caps else {
+        return;
+    };
     let out = unsafe { &mut *out_caps };
-    out.valid = u32::from(caps.valid);
+    out.valid = 1;
     out.scdc_present = u32::from(caps.scdc_present);
     out.lte_340mcsc_scramble = u32::from(caps.lte_340mcsc_scramble);
-    out.max_tmds_char_rate_mhz = u32::from(caps.max_tmds_char_rate_mhz);
-    out.max_frl_rate = u32::from(caps.max_frl_rate);
-    out.dsc_1p2 = u32::from(caps.dsc_1p2);
-    out.dsc_max_frl_rate = u32::from(caps.dsc_max_frl_rate);
+    out.max_tmds_char_rate_mhz = caps
+        .max_tmds_char_rate
+        .map_or(0, |rate| u32::from(rate.mhz()));
+    out.max_frl_rate = u32::from(caps.max_frl_rate.code());
+    if let Some(dsc) = caps.dsc {
+        out.dsc_1p2 = 1;
+        out.dsc_max_frl_rate = u32::from(dsc.max_frl.code());
+    }
 }
 
 #[unsafe(no_mangle)]
