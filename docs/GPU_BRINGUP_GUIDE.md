@@ -239,9 +239,14 @@ fi
 # before advancing to STAGE+1 or Stage 3b.
 dmesg_since_start
 
-# Clean unload before advancing to the next stage
-echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
-sudo rmmod nvidia_rs
+# Clean unload before advancing to the next stage. nvidia_rs pins itself while a GPU is
+# bound for DMA ownership, so rmmod alone fails with "Module nvidia_rs is in use"; the
+# helper unmounts /dev/nvidia* aliases, unbinds the PCI/platform device, unloads the
+# companion modules, and restores stock nvidia by default:
+sudo tools/unload_nvdriver.sh --bdf "$BDF"
+# or, for a manual unload without restoring stock:
+# echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
+# sudo rmmod nvidia_rs
 ```
 
 ### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)

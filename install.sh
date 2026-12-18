@@ -345,6 +345,13 @@ if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
   done
 fi
+if [ -d /sys/bus/platform/drivers/nvidia_rs_gv11b ]; then
+  for dev in /sys/bus/platform/drivers/nvidia_rs_gv11b/*; do
+    [ -e "$dev" ] && [ -L "$dev" ] || continue
+    [ "$(basename "$dev")" != module ] || continue
+    echo "$(basename "$dev")" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind >/dev/null 2>&1 || true
+  done
+fi
 if [ "$UNLOAD_STOCK" = "1" ]; then
   for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
     # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
