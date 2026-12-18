@@ -256,6 +256,17 @@ extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_ind
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h,
 				     u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
+struct nv_rs_hdmi_sink_caps {
+	u32 valid;
+	u32 scdc_present;
+	u32 lte_340mcsc_scramble;
+	u32 max_tmds_char_rate_mhz;
+	u32 max_frl_rate;
+	u32 dsc_1p2;
+	u32 dsc_max_frl_rate;
+};
+extern void nv_rs_nvkms_hdmi_sink_caps(const u8 *edid, u32 edid_len,
+				       struct nv_rs_hdmi_sink_caps *out_caps);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
 					 u64 p_flip_head, u32 num_flip_heads);
@@ -432,6 +443,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
 #define NV0073_CMD_DFP_GET_INFO               0x00731140U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
+#define NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS 0x00730293U
 #define NV0073_CMD_SPECIFIC_DISPLAY_CHANGE    0x007302a4U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM 0x00730275U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
@@ -4220,6 +4232,8 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
 		 * ran, so wait for the counters to meet. */
 		usleep_range(200, 500);
 	}
+	pr_debug("nvidia_rs_modeset: pb wait_idle timeout target=%u get=0x%08x\n",
+		 target_put, readl(ch_ctrl + 4U));
 	return false;
 }
 
@@ -4234,6 +4248,116 @@ static u32 kms_sor_protocol_for_conn(u32 conn_type)
 	default:
 		return NVDISP_SOR_PROTO_DP_A;
 	}
+}
+
+static void kms_get_hdmi_sink_caps(struct nv_rs_kms_device *dev, u32 dpy_id,
+				   struct nv_rs_hdmi_sink_caps *out)
+{
+	u8 *edid;
+	u32 edid_len = 0U;
+
+	memset(out, 0, sizeof(*out));
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return;
+	edid = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
+	if (!edid)
+		return;
+	if (kms_get_edid(dev, dpy_id, edid, NV_RS_KMS_EDID_MAX_BYTES,
+			 &edid_len) == 0 && edid_len >= 128U)
+		nv_rs_nvkms_hdmi_sink_caps(edid, edid_len, out);
+	kfree(edid);
+}
+
+static u32 kms_hdmi_sink_caps_bits(const struct nv_rs_hdmi_sink_caps *caps)
+{
+	u32 bits = 0U;
+
+	if (!caps || !caps->valid)
+		return 0U;
+	if (caps->max_tmds_char_rate_mhz > 0U)
+		bits |= BIT(0); /* GT_340MHZ_CLOCK_SUPPORTED */
+	if (caps->lte_340mcsc_scramble)
+		bits |= BIT(1); /* LTE_340MHZ_SCRAMBLING_SUPPORTED */
+	if (caps->scdc_present)
+		bits |= BIT(2); /* SCDC_SUPPORTED */
+	bits |= (caps->max_frl_rate & 0x7U) << 3;
+	if (caps->dsc_1p2)
+		bits |= BIT(6); /* DSC_12_SUPPORTED */
+	bits |= (caps->dsc_max_frl_rate & 0x7U) << 7;
+	return bits;
+}
+
+/* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_SINK_CAPS (0x00730293, 12 bytes,
+ * subDeviceInstance/displayId/caps).  GSP-RM defaults an HDMI sink to HDMI 1.4
+ * (no scrambling, no FRL) until this reports the HF-VSDB capabilities. */
+static void kms_send_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	struct nv_rs_hdmi_sink_caps caps;
+	u8 params[12];
+	u32 caps_bits, st;
+
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return;
+	kms_get_hdmi_sink_caps(dev, dpy_id, &caps);
+	caps_bits = kms_hdmi_sink_caps_bits(&caps);
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+	memcpy(params + 0x08, &caps_bits, sizeof(caps_bits));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS,
+			    params, sizeof(params));
+	pr_debug("nvidia_rs_modeset: SET_HDMI_SINK_CAPS dpy=0x%x caps=0x%x st=0x%x\n",
+		 dpy_id, caps_bits, st);
+}
+
+static u32 kms_hdmi_frl_rate_for_eff_clock(u64 eff_pclk_hz)
+{
+	/* Effective 24bpp-equivalent pixel clock vs 4-lane FRL usable rate:
+	 * 4L@6G (~21.3G) ~880M, 4L@8G (~28.4G) ~1180M, 4L@10G (~35.5G) ~1480M,
+	 * 4L@12G (~42.6G). */
+	if (eff_pclk_hz > 1480000000ULL)
+		return 6U; /* 4 lanes @ 12 Gbps */
+	if (eff_pclk_hz > 1180000000ULL)
+		return 5U; /* 4 lanes @ 10 Gbps */
+	if (eff_pclk_hz > 880000000ULL)
+		return 4U; /* 4 lanes @ 8 Gbps */
+	return 3U; /* 4 lanes @ 6 Gbps */
+}
+
+/* Returns the sink TMDS character-rate limit in MHz; 0 in the HF-VSDB means
+ * the sink is limited to 340 MHz, and an unavailable EDID gets the same
+ * conservative limit. */
+static u32 kms_hdmi_sink_limit_for_caps(const struct nv_rs_hdmi_sink_caps *caps)
+{
+	if (!caps || !caps->valid)
+		return 340U;
+	return caps->max_tmds_char_rate_mhz ? caps->max_tmds_char_rate_mhz : 340U;
+}
+
+/* Checks whether the sink's advertised TMDS/scrambling/FRL capabilities can
+ * carry a mode with the given effective TMDS character clock. */
+static bool kms_hdmi_mode_allowed(struct nv_rs_kms_device *dev, u32 dpy_id,
+				  u64 tmds_hz)
+{
+	struct nv_rs_hdmi_sink_caps caps;
+
+	kms_get_hdmi_sink_caps(dev, dpy_id, &caps);
+	if (tmds_hz > 600000000ULL) {
+		u32 req = kms_hdmi_frl_rate_for_eff_clock(tmds_hz);
+
+		if (!caps.valid || !caps.scdc_present ||
+		    caps.max_frl_rate == 0U || caps.max_frl_rate < req)
+			return false;
+		return true;
+	}
+	if (tmds_hz > 340000000ULL) {
+		if (!caps.valid || !caps.scdc_present ||
+		    caps.max_tmds_char_rate_mhz == 0U ||
+		    tmds_hz > (u64)kms_hdmi_sink_limit_for_caps(&caps) * 1000000ULL)
+			return false;
+		return true;
+	}
+	return tmds_hz <= (u64)kms_hdmi_sink_limit_for_caps(&caps) * 1000000ULL;
 }
 
 /* Issues NV0073_CTRL_CMD_DFP_ASSIGN_SOR (0x00731152, 80 bytes, REA nvAssignSOREvo &
@@ -4694,27 +4818,32 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
  * Returns true if FRL training succeeded. */
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u64 eff_pclk_hz)
 {
+	struct nv_rs_hdmi_sink_caps caps;
 	u8 params[16];
-	u32 frl_rate;
+	u32 frl_rate, st, returned = 0U;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
-	/* Effective 24bpp-equivalent pixel clock (`pclk * bpc / 8`) vs 4-lane FRL usable rate:
-	 * 4L@6G (~21.3G) ~880M, 4L@8G (~28.4G) ~1180M, 4L@10G (~35.5G) ~1480M, 4L@12G (~42.6G). */
-	if (eff_pclk_hz > 1480000000ULL)
-		frl_rate = 6U; /* 4 lanes @ 12 Gbps (48G) */
-	else if (eff_pclk_hz > 1180000000ULL)
-		frl_rate = 5U; /* 4 lanes @ 10 Gbps (40G) */
-	else if (eff_pclk_hz > 880000000ULL)
-		frl_rate = 4U; /* 4 lanes @ 8 Gbps (32G) */
-	else
-		frl_rate = 3U; /* 4 lanes @ 6 Gbps (24G) */
+	kms_get_hdmi_sink_caps(dev, dpy_id, &caps);
+	if (!caps.valid || !caps.scdc_present || caps.max_frl_rate == 0U)
+		return false;
+	frl_rate = kms_hdmi_frl_rate_for_eff_clock(eff_pclk_hz);
+	if (frl_rate > caps.max_frl_rate)
+		return false;
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 0x08, &frl_rate, sizeof(frl_rate));
-	return kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			      NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG,
-			      params, sizeof(params)) == 0;
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG,
+			    params, sizeof(params));
+	if (st != 0)
+		return false;
+	memcpy(&returned, params + 0x08, sizeof(returned));
+	pr_debug("nvidia_rs_modeset: SET_HDMI_FRL_CFG dpy=0x%x req=%u ret=0x%x st=0x%x\n",
+		 dpy_id, frl_rate, returned, st);
+	if ((returned & 0x7U) == 0U || (returned & 0x7U) < frl_rate)
+		return false;
+	return true;
 }
 
 /* Issues NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE (0x50700457, 20 bytes, ctrl5070or.h)
@@ -5967,7 +6096,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_UPDATE, 0U);
+			NVDISP_CORE_UPDATE, 0x1U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 	/* Ensure the window detach + Core UPDATE completes before disable/teardown
 	 * so DRM/DP never tear down scanout or link state while active. */
@@ -6163,8 +6292,16 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	    !dev->has_physical_connectors || dpy_id == 0U)
 		return 0;
 	if (connector_type != NV_RS_KMS_CONN_DP &&
-	    connector_type != NV_RS_KMS_CONN_EDP)
+	    connector_type != NV_RS_KMS_CONN_EDP) {
+		if (connector_type == NV_RS_KMS_CONN_HDMI) {
+			u64 hdmi_tmds_hz = nvdisp_fourcc_is_10bpc(fb_format) ?
+				div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
+
+			if (!kms_hdmi_mode_allowed(dev, dpy_id, hdmi_tmds_hz))
+				return -EINVAL;
+		}
 		return 0;
+	}
 
 	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
@@ -6661,6 +6798,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		pr_debug("nvidia_rs_modeset: core modeset dpy=0x%x type=%u sor=%u proto=%u tmds_hz=%llu\n",
 			 commit->dpy_id, commit->connector_type, sor, sor_proto,
 			 (unsigned long long)tmds_hz);
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI)
+			kms_send_hdmi_sink_caps_gsp(dev, commit->dpy_id);
 		kms_display_change_gsp(dev, commit->dpy_id, true);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 			kms_enable_hdmi_gsp(dev, commit->dpy_id, true);

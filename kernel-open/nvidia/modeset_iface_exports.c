@@ -216,6 +216,7 @@ extern int nv_rs_nvkms_validate_accel_vblank_sem_controls(u64 address, u32 size,
 extern int nv_rs_nvkms_validate_580_cmd_63(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_validate_580_cmd_64(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_index, void *out_timing);
+extern void nv_rs_nvkms_hdmi_sink_caps(const u8 *edid, u32 edid_len, void *out_caps);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
@@ -925,6 +926,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_validate_accel_vblank_sem_controls);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_63);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_64);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_from_edid);
+EXPORT_SYMBOL(nv_rs_nvkms_hdmi_sink_caps);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);

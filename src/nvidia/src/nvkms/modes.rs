@@ -1400,6 +1400,80 @@ impl EdidTimings<'_> {
     }
 }
 
+/// HDMI Forum vendor-specific EDID block (HF-VSDB) OUI in wire order.
+const HDMI_FORUM_OUI: [u8; 3] = [0xd8, 0x5d, 0xc4];
+
+/// HDMI Forum sink capabilities parsed from the HF-VSDB in a CEA-861 extension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdmiForumCaps {
+    /// True when a version-1 HDMI Forum VSDB was found.
+    pub valid: bool,
+    /// Sink supports Status and Control Data Channel (SCDC) / scrambling.
+    pub scdc_present: bool,
+    /// Sink supports scrambling below 340 MHz (`LTE_340Mcsc_Scramble`).
+    pub lte_340mcsc_scramble: bool,
+    /// Maximum TMDS character rate in MHz (raw field * 5). Zero means <=340 MHz.
+    pub max_tmds_char_rate_mhz: u16,
+    /// Maximum FRL rate code (0..=6: none, 3L3G, 3L6G, 4L6G, 4L8G, 4L10G, 4L12G).
+    pub max_frl_rate: u8,
+    /// Sink supports VESA DSC 1.2a over HDMI (optional HF-VSDB field).
+    pub dsc_1p2: bool,
+    /// Maximum FRL rate for DSC transport (optional HF-VSDB field).
+    pub dsc_max_frl_rate: u8,
+}
+
+/// Parses the HDMI Forum HF-VSDB inside a CTA-861 extension block.
+///
+/// Without this information GSP-RM assumes HDMI 1.4 and never enables TMDS
+/// scrambling, so modes above 340 MHz come up blank on the sink.
+pub fn parse_hdmi_forum_caps(edid: &[u8]) -> HdmiForumCaps {
+    let mut caps = HdmiForumCaps::default();
+    if !edid_base_block_valid(edid) || edid.len() < 256 {
+        return caps;
+    }
+    let (blocks, _) = edid.as_chunks::<128>();
+    let ext_count = usize::from(edid[126]).min(blocks.len() - 1);
+    for bi in 1..=ext_count {
+        let block = &blocks[bi];
+        if block[0] != 0x02 {
+            continue;
+        }
+        let dtd_offset = usize::from(block[2]);
+        let end = if (4..=127).contains(&dtd_offset) {
+            dtd_offset
+        } else {
+            127
+        };
+        let mut pos = 4usize;
+        while pos < end {
+            let header = block[pos];
+            let len = usize::from(header & 0x1f);
+            if len == 0 || pos + 1 + len > end {
+                break;
+            }
+            let payload = &block[pos + 1..pos + 1 + len];
+            if header >> 5 == 3 && payload.len() >= 7 && payload[..3] == HDMI_FORUM_OUI {
+                if payload[3] >= 1 {
+                    caps.valid = true;
+                    caps.max_tmds_char_rate_mhz = u16::from(payload[4]) * 5;
+                    caps.scdc_present = payload[5] & 0x80 != 0;
+                    caps.lte_340mcsc_scramble = payload[5] & 0x08 != 0;
+                    let frl = payload[6] >> 4;
+                    caps.max_frl_rate = if frl <= 6 { frl } else { 0 };
+                    if payload.len() >= 12 {
+                        caps.dsc_1p2 = payload[10] & 0x80 != 0;
+                        let dfrl = payload[11] >> 4;
+                        caps.dsc_max_frl_rate = if dfrl <= 6 { dfrl } else { 0 };
+                    }
+                }
+                return caps;
+            }
+            pos += 1 + len;
+        }
+    }
+    caps
+}
+
 /// Extracts monitor name string (EDID descriptor tag `0xfc`) into `out_name`.
 pub fn extract_edid_monitor_name(edid: &[u8], out_name: &mut [u8]) -> usize {
     if !edid_base_block_valid(edid) || out_name.is_empty() {
@@ -3030,5 +3104,58 @@ mod tests {
         assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
         assert_eq!(mode.pixel_clock_khz, 65_000);
         assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+    }
+
+    fn edid_with_hdmi_forum_payload(payload: &[u8]) -> [u8; 256] {
+        let mut edid = [0u8; 256];
+        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[126] = 1;
+        edid[127] = 0u8.wrapping_sub(edid[..127].iter().copied().fold(0u8, u8::wrapping_add));
+        let ext = &mut edid[128..256];
+        ext[0] = 0x02;
+        ext[1] = 0x03;
+        let dtd_offset = 5 + payload.len();
+        ext[2] = dtd_offset as u8;
+        ext[4] = 0x60 | payload.len() as u8;
+        ext[5..5 + payload.len()].copy_from_slice(payload);
+        ext[127] = 0u8.wrapping_sub(ext[..127].iter().copied().fold(0u8, u8::wrapping_add));
+        edid
+    }
+
+    #[test]
+    fn hdmi_forum_caps_reads_the_hf_vsdb_sink_capabilities() {
+        let edid = edid_with_hdmi_forum_payload(&[
+            0xd8, 0x5d, 0xc4, // HDMI Forum OUI
+            0x01, // version
+            0x78, // 600 MHz max TMDS character rate
+            0x80, // SCDC present, no sub-340 scrambling
+            0x5b, // max FRL 5 (4 lanes @ 10 Gbps), UHD VIC, deep color 4:2:0
+            0x02, 0x28, 0x78,
+        ]);
+        let caps = parse_hdmi_forum_caps(&edid);
+        assert!(caps.valid);
+        assert!(caps.scdc_present);
+        assert!(!caps.lte_340mcsc_scramble);
+        assert_eq!(caps.max_tmds_char_rate_mhz, 600);
+        assert_eq!(caps.max_frl_rate, 5);
+        assert!(!caps.dsc_1p2);
+        assert_eq!(caps.dsc_max_frl_rate, 0);
+    }
+
+    #[test]
+    fn hdmi_forum_caps_rejects_missing_or_truncated_hf_vsdb() {
+        assert!(!parse_hdmi_forum_caps(&edid_with_hdmi_forum_payload(&[])).valid);
+        assert!(!parse_hdmi_forum_caps(&edid_with_hdmi_forum_payload(&[
+            0xd8, 0x5d, 0xc4, 0x01, 0x78
+        ]))
+        .valid);
+        let mut edid = edid_with_hdmi_forum_payload(&[
+            0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x5b,
+        ]);
+        edid[128 + 2] = 4; // dtd_offset ends before the block
+        edid[128 + 127] = 0u8.wrapping_sub(
+            edid[128..255].iter().copied().fold(0u8, u8::wrapping_add),
+        );
+        assert!(!parse_hdmi_forum_caps(&edid).valid);
     }
 }

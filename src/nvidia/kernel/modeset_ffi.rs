@@ -2859,6 +2859,44 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     nv_rs_core::nvkms::modes::validate_mode_index_from_edid(slice, mode_index, out)
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvkmsHdmiSinkCaps {
+    pub valid: u32,
+    pub scdc_present: u32,
+    pub lte_340mcsc_scramble: u32,
+    pub max_tmds_char_rate_mhz: u32,
+    pub max_frl_rate: u32,
+    pub dsc_1p2: u32,
+    pub dsc_max_frl_rate: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_hdmi_sink_caps(
+    edid: *const u8,
+    edid_len: u32,
+    out_caps: *mut NvkmsHdmiSinkCaps,
+) {
+    if out_caps.is_null() {
+        return;
+    }
+    let slice = if edid.is_null() || edid_len == 0 {
+        &[][..]
+    } else {
+        let n = (edid_len as usize).min(2048);
+        unsafe { core::slice::from_raw_parts(edid, n) }
+    };
+    let caps = nv_rs_core::nvkms::modes::parse_hdmi_forum_caps(slice);
+    let out = unsafe { &mut *out_caps };
+    out.valid = u32::from(caps.valid);
+    out.scdc_present = u32::from(caps.scdc_present);
+    out.lte_340mcsc_scramble = u32::from(caps.lte_340mcsc_scramble);
+    out.max_tmds_char_rate_mhz = u32::from(caps.max_tmds_char_rate_mhz);
+    out.max_frl_rate = u32::from(caps.max_frl_rate);
+    out.dsc_1p2 = u32::from(caps.dsc_1p2);
+    out.dsc_max_frl_rate = u32::from(caps.dsc_max_frl_rate);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mode_validate(
     timing: *const nv_rs_core::nvkms::modes::NvkmsModeTiming,
