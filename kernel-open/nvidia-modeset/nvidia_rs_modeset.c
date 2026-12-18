@@ -2720,15 +2720,21 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			bool need_quiesce = (kms_dp_pending_dsc_mask(dev) != 0U);
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				kms_audio_disable_head(dev, &dev->heads[i], false);
-				if (kms_head_needs_quiesce(&dev->heads[i])) {
+				struct nv_rs_kms_head_state *hs = &dev->heads[i];
+				bool active = hs->hw_active || hs->hw_dpy_id != 0U ||
+					      kms_head_needs_quiesce(hs);
+
+				kms_audio_disable_head(dev, hs, false);
+				if (active) {
 					need_quiesce = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
-						dev->heads[i].hw_active = false;
-						dev->heads[i].hw_detach_pending = false;
-					} else if (dev->heads[i].hw_dsc_enabled &&
-						   dev->heads[i].hw_dpy_id != 0) {
-						unquiesced_mask |= dev->heads[i].hw_dpy_id;
+						hs->hw_active = false;
+						hs->hw_detach_pending = false;
+					} else {
+						hs->hw_detach_pending = true;
+						if (hs->hw_dsc_enabled &&
+						    hs->hw_dpy_id != 0)
+							unquiesced_mask |= hs->hw_dpy_id;
 					}
 				}
 				if (dev->heads[i].hw_dsc_enabled && dev->heads[i].hw_dpy_id != 0) {
