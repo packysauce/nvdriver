@@ -2815,12 +2815,14 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				}
 			}
 			pending_mask = kms_dp_pending_dsc_mask(dev);
-			if (need_quiesce && dev->hw_channels_ready && dev->caps.disp_class != 0) {
-				/* Free NvDisplay (parent of Core/Window/Cursor channels) before
-				 * mutating DP sink DSC/FEC via NV_KMS_H_DISP_COMMON so even a
-				 * stalled Core channel cannot still be scanning out compressed pixels. */
+			if (dev->hw_channels_ready && dev->caps.disp_class != 0) {
+				/* Free the NvDisplay parent explicitly before client destroy:
+				 * freeing only the child channels and letting the root-client
+				 * free cascade to the parent leaves the display engine busy, so
+				 * the next GSP-RM session times out allocating its core channel
+				 * with NV_ERR_TIMEOUT (0x65). */
 				u32 disp_st = kms_rm_free_status(h_client, NV_KMS_H_DEVICE,
-								 NV_KMS_H_NVDISPLAY);
+							 NV_KMS_H_NVDISPLAY);
 
 				if (disp_st == 0U || disp_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
 					dev->hw_channels_ready = false;
