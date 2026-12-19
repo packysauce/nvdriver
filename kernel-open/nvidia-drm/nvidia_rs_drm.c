@@ -4697,6 +4697,20 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	nv_rs_drm_clear_master(found);
 
 	nv_rs_drm_unplug_locked(found, dev);
+	/*
+	 * Tear down the KMS display session synchronously here, while nvidia_rs
+	 * still owns a live GSP-RM session.  drm_dev_unplug() + shutdown() have
+	 * already stopped the CRTCs; if any userspace DRM fd (compositor, swaybg,
+	 * seatd, logind) is still open, nv_rs_drm_release() (and therefore
+	 * kms_close_device -> GSP_RM_CONTROL display detach/free) would otherwise
+	 * be deferred until after nvidia_rs' GPU teardown, where ga10x::get() is
+	 * gone and the detach silently returns ST_NOT_SUPPORTED (0x56), leaving
+	 * the display channels and pushbuffers bound for the next load (0x65).
+	 */
+	if (found->kms_dev) {
+		nv_kms.close_device(found->kms_dev);
+		found->kms_dev = NULL;
+	}
 	mutex_unlock(&nv_rs_drm_reg_lock);
 
 	if (dev) {
