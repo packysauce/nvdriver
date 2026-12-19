@@ -113,6 +113,11 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 					 u32 h_ctxdma);
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client, u32 h_class,
 					    u32 h_instance);
+/* Scoped NV0073_CTRL_CMD_SPECIFIC_DISPLAY_CHANGE bracketing; START/END cannot
+ * be issued separately, and END runs even when the callback fails/returns early. */
+extern int nv_rs_modeset_with_display_change(u32 h_client, u32 h_object,
+					     u32 new_devices,
+					     int (*body)(void *), void *arg);
 extern void nv_rs_irq_stats_dump(void);
 /* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
@@ -2667,10 +2672,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		for (hh = 0; hh < NV_RS_KMS_MAX_HEADS; hh++) {
 			void __iomem *hb = dev->disp_bar0 + 0x2000U + hh * 0x400U;
 
-			pr_info("nvidia_rs_modeset: teardown head %u r00=0x%08x r04=0x%08x r08=0x%08x r20=0x%08x r74=0x%08x\n",
+			pr_info("nvidia_rs_modeset: teardown head %u r00=0x%08x r04=0x%08x r08=0x%08x r0c=0x%08x r20=0x%08x r74=0x%08x\n",
 				hh, readl(hb + 0x0000U), readl(hb + 0x0004U),
-				readl(hb + 0x0008U), readl(hb + 0x0020U),
-				readl(hb + 0x0074U));
+				readl(hb + 0x0008U), readl(hb + 0x000cU),
+				readl(hb + 0x0020U), readl(hb + 0x0074U));
 		}
 		/* Host-side FE push-buffer client: the state the next RM cannot
 		 * reprogram while it waits for the engine to go idle.  Stop it
@@ -4391,25 +4396,6 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 	return fallback;
 }
 
-/* Issues NV0073_CTRL_CMD_SPECIFIC_DISPLAY_CHANGE (0x007302a4, 16 bytes,
- * subDeviceInstance/newDevices/properties/enable), the bracket stock NVKMS wraps
- * around every modeset (nvRmBeginEndModeset) so RM sees the new display config. */
-static void kms_display_change_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool start)
-{
-	u8 params[16];
-	u32 new_devices = dpy_id, enable = start ? 1U : 0U, st;
-
-	if (!dev || !dev->h_client || dpy_id == 0)
-		return;
-	memset(params, 0, sizeof(params));
-	memcpy(params + 4, &new_devices, sizeof(new_devices));
-	memcpy(params + 12, &enable, sizeof(enable));
-	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			    NV0073_CMD_SPECIFIC_DISPLAY_CHANGE, params, sizeof(params));
-	pr_debug("nvidia_rs_modeset: DISPLAY_CHANGE dpy=0x%x start=%d st=0x%x\n",
-		 dpy_id, start, st);
-}
-
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE (0x00730273, 12 bytes, REA
  * nvDpyUpdateHdmiPreModesetEvo) before Core modeset kickoff on HDMI connectors. */
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool enable)
@@ -4835,6 +4821,10 @@ static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u64
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 0x08, &frl_rate, sizeof(frl_rate));
+	/* bDoNotSkipLt (+0x0d): a fresh driver load or mode re-enable must
+	 * retrain the link; otherwise RM may skip training because the requested
+	 * rate matches the previous session and the sink stays black. */
+	params[0x0d] = 1U;
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG,
 			    params, sizeof(params));
@@ -4846,6 +4836,24 @@ static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u64
 	if ((returned & 0x7U) == 0U || (returned & 0x7U) < frl_rate)
 		return false;
 	return true;
+}
+
+static void kms_disable_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	u8 params[16];
+	u32 rate = 0U, st;
+
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return;
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+	memcpy(params + 0x08, &rate, sizeof(rate));
+	params[0x0d] = 1U;
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG,
+			    params, sizeof(params));
+	pr_debug("nvidia_rs_modeset: disable HDMI FRL dpy=0x%x st=0x%x\n",
+		 dpy_id, st);
 }
 
 /* Issues NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE (0x50700457, 20 bytes, ctrl5070or.h)
@@ -6066,7 +6074,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 160U))
 		return false;
 	/* Tear down head audio only after confirming Core ring space for detach. */
 	kms_audio_disable_head(dev, hs, false);
@@ -6083,6 +6091,38 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	if (hs->hw_dpy_id != 0)
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
+	/* Disable the head's window channel the stock way: clear every ISO
+	 * surface ctxdma/offset (all eyes/planes = 6 slots) and kick a Window
+	 * UPDATE.  Clearing only the Core window routing leaves the window
+	 * channel holding stale ISO handles and keeps the display engine busy;
+	 * the next GSP-RM session then either times out or comes up without a
+	 * usable scanout. */
+	if (dev->win_ready[head] && dev->win_pb[head].cpu_va) {
+		void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U +
+					 win * NV_UDISP_CHANNEL_STRIDE;
+		u32 iso;
+
+		if (nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head],
+					&dev->win_put[head], 128U)) {
+			for (iso = 0; iso < 6U; iso++) {
+				nvdisp_pb_push1(&dev->win_pb[head],
+						&dev->win_put[head],
+						NVDISP_WIN_SET_CTX_DMA_ISO0 +
+						iso * 4U, 0U);
+				nvdisp_pb_push1(&dev->win_pb[head],
+						&dev->win_put[head],
+						NVDISP_WIN_SET_OFFSET_ISO0 +
+						iso * 4U, 0U);
+			}
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+			if (!nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+				return false;
+		} else {
+			return false;
+		}
+	}
 	/* Detach window from head and issue Core UPDATE. */
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
@@ -6097,6 +6137,20 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
+	/* A real scanout leaves HEAD_SET_PIXEL_CLOCK_FREQUENCY armed
+	 * (teardown trace: r0c=0x08d9ee20 vs 0 before any modeset).  Clear the
+	 * head pixel clock before the final Core UPDATE so the head stops
+	 * requesting pixels after SOR/window teardown. */
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_PCLK_FREQ, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_PCLK_MAX, 0U);
+	if (nvdisp_core_is_c9_plus(dev)) {
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_PCLK_FREQ_HI, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_PCLK_MAX_HI, 0U);
+	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_UPDATE, 0x1U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -6535,10 +6589,10 @@ static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commi
 	return 0;
 }
 
-static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
-			      const struct nv_rs_kms_head_commit *commit,
-			      void __iomem **out_wait_win_ctrl,
-			      u32 *out_wait_win_put)
+static int kms_hw_commit_head_inner(struct nv_rs_kms_device *dev,
+				    const struct nv_rs_kms_head_commit *commit,
+				    void __iomem **out_wait_win_ctrl,
+				    u32 *out_wait_win_put)
 {
 	u32 head = commit->head;
 	u32 head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
@@ -6802,12 +6856,16 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 (unsigned long long)tmds_hz);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI)
 			kms_send_hdmi_sink_caps_gsp(dev, commit->dpy_id);
-		kms_display_change_gsp(dev, commit->dpy_id, true);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 			kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
-			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
-			    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
-				link_ok = false;
+			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL) {
+				if (!kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
+					link_ok = false;
+			} else {
+				/* Leaving FRL configured on the sink when switching
+				 * back to TMDS keeps the TV dark. */
+				kms_disable_hdmi_frl_gsp(dev, commit->dpy_id);
+			}
 		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
 			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
 			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
@@ -6948,7 +7006,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 
-		kms_display_change_gsp(dev, commit->dpy_id, false);
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
@@ -7098,6 +7155,69 @@ out_cursor_imm:
 	    dev->caps.cursor_channel_class != 0)
 		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);
 	return 0;
+}
+
+struct kms_commit_bracket_arg {
+	struct nv_rs_kms_device *dev;
+	const struct nv_rs_kms_head_commit *commit;
+	void __iomem **out_wait_win_ctrl;
+	u32 *out_wait_win_put;
+};
+
+static int kms_commit_bracket_body(void *arg)
+{
+	struct kms_commit_bracket_arg *a = arg;
+
+	return kms_hw_commit_head_inner(a->dev, a->commit,
+					a->out_wait_win_ctrl, a->out_wait_win_put);
+}
+
+/* Stock NVKMS brackets every modeset change (enable and disable) with
+ * DISPLAY_CHANGE(START/END) carrying the new display mask.  Page flips do not
+ * change the display configuration and stay outside the bracket. */
+static bool kms_commit_should_bracket_display_change(
+	const struct nv_rs_kms_device *dev,
+	const struct nv_rs_kms_head_commit *commit)
+{
+	const struct nv_rs_kms_head_state *hs;
+
+	if (!dev || !commit || commit->head >= dev->num_heads ||
+	    !dev->h_client || !dev->rm_disp_ready)
+		return false;
+	hs = &dev->heads[commit->head];
+	if (!commit->enable) {
+		/* Disabling a display announces an empty display mask. */
+		return hs->hw_dpy_id != 0U && !hs->hw_disable_cleanup_pending;
+	}
+	if (commit->mode.hdisplay == 0 || commit->mode.vdisplay == 0 ||
+	    commit->dpy_id == 0U)
+		return false;
+	return !hs->hw_active || hs->hw_detach_pending ||
+	       hs->hw_dpy_id != commit->dpy_id ||
+	       memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
+	       (nvdisp_fourcc_is_10bpc(commit->fb_format) !=
+		nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
+}
+
+static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
+			      const struct nv_rs_kms_head_commit *commit,
+			      void __iomem **out_wait_win_ctrl,
+			      u32 *out_wait_win_put)
+{
+	struct kms_commit_bracket_arg arg = {
+		.dev = dev,
+		.commit = commit,
+		.out_wait_win_ctrl = out_wait_win_ctrl,
+		.out_wait_win_put = out_wait_win_put,
+	};
+
+	if (!kms_commit_should_bracket_display_change(dev, commit))
+		return kms_hw_commit_head_inner(dev, commit,
+						out_wait_win_ctrl, out_wait_win_put);
+	return nv_rs_modeset_with_display_change(dev->h_client,
+						 NV_KMS_H_DISP_COMMON,
+						 commit->enable ? commit->dpy_id : 0U,
+						 kms_commit_bracket_body, &arg);
 }
 
 static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)

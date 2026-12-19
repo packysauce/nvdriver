@@ -80,6 +80,9 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client,
                                          u32 h_channel, u32 h_ctxdma);
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client,
                                             u32 h_class, u32 h_instance);
+extern int nv_rs_modeset_with_display_change(u32 h_client, u32 h_object,
+                                             u32 new_devices,
+                                             int (*body)(void *), void *arg);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
                                      const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
                                      const void *mode, void *out_plan);
@@ -849,6 +852,7 @@ EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_detach_pushbuf);
+EXPORT_SYMBOL(nv_rs_modeset_with_display_change);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
